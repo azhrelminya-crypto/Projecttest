@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">متابعة الموجهين</string>
+    <string name="gps_permission_rationale_title">صلاحية الموقع الجغرافي مطلوبة</string>
+    <string name="gps_permission_rationale_body">يحتاج التطبيق إلى صلاحية الموقع الجغرافي لتسجيل إحداثيات GPS الفعلية ودقة التحديد عند تسجيل الزيارة الميدانية.</string>
+    <string name="gps_permission_denied_message">تم رفض صلاحية الموقع الجغرافي. يرجى السماح بالوصول إلى الموقع لالتقاط الإحداثيات الفعلية.</string>
+    <string name="gps_permission_permanently_denied_message">تم رفض صلاحية الموقع الجغرافي بشكل دائم. افتح إعدادات التطبيق لتفعيل إذن الموقع.</string>
+    <string name="gps_open_settings">فتح إعدادات التطبيق</string>
+    <string name="gps_grant_permission">منح صلاحية الموقع</string>
+    <string name="gps_capture_button">التقاط الموقع الحالي (GPS)</string>
+    <string name="gps_capturing">جارٍ تحديد الموقع الجغرافي…</string>
+    <string name="gps_services_disabled">خدمة الموقع (GPS) مغلقة على الجهاز. يرجى تفعيلها ثم إعادة المحاولة.</string>
+    <string name="gps_unavailable_error">تعذر الحصول على قراءة GPS صالحة حاليًا. تأكد من تفعيل الموقع في مكان مفتوح وأعد المحاولة.</string>
+    <string name="gps_coordinates_format">خط العرض: %1$.6f | خط الطول: %2$.6f | الدقة: ±%3$.1f م</string>
+    <string name="visit_record_title">تسجيل زيارة ميدانية جديدة</string>
+    <string name="visit_select_assignment">اختر التكليف المفتوح</string>
+    <string name="visit_no_eligible_assignments">لا توجد تكليفات مفتوحة متاحة حاليًا للتسجيل (مجدولة، مستحقة اليوم، أو متأخرة).</string>
+    <string name="visit_notes_label">ملاحظات الزيارة الميدانية</string>
+    <string name="visit_exempted_label">زيارة معفاة / متعذرة</string>
+    <string name="visit_save_button">حفظ الزيارة</string>
+    <string name="visit_manual_sync_button">مزامنة الآن</string>
+    <string name="visit_deferred_sync_notice">يتم حفظ الزيارات محليًا فقط حاليًا. الرفع السحابي مؤجل حتى اعتماد آلية توقيت خادم موثوقة متوافقة مع Firestore.</string>
+    <string name="general_supervisor_role_label">الموجه العام</string>
+    <string name="minya_azhari_zone_name">منطقة المنيا الأزهرية</string>
+</resources>

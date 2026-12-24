@@ -1,0 +1,6 @@
+{
+  "name": "متابعة الموجهين",
+  "description": "تطبيق إدارة ومتابعة زيارات الموجهين للمدارس والمعاهد التعليمية",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

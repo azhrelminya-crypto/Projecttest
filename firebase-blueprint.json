@@ -1,0 +1,318 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated staff profile keyed by normalizedEmployeeId",
+      "type": "object",
+      "properties": {
+        "employeeId": { "type": "string", "description": "Normalized unique employee ID" },
+        "uid": { "type": "string", "description": "Firebase Auth UID" },
+        "fullName": { "type": "string" },
+        "role": { "type": "string", "enum": ["GENERAL_ADMIN", "ADMINISTRATION_MANAGER", "SUPERVISOR", "GENERAL_SUPERVISOR"] },
+        "administrationId": { "type": "string", "description": "Educational administration ID, ALL for GENERAL_ADMIN, or MINYA_AZHARI_ZONE for GENERAL_SUPERVISOR" },
+        "specialization": { "type": "string" },
+        "phone": { "type": "string" },
+        "internalEmail": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "isApproved": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["employeeId", "uid", "fullName", "role", "administrationId", "internalEmail", "isActive", "isApproved", "createdAt"]
+    },
+    "Administration": {
+      "title": "Administration",
+      "description": "Educational administration unit",
+      "type": "object",
+      "properties": {
+        "administrationId": { "type": "string" },
+        "name": { "type": "string" },
+        "managerName": { "type": "string" },
+        "contactInfo": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["administrationId", "name", "managerName", "isActive", "createdAt", "updatedAt"]
+    },
+    "School": {
+      "title": "School",
+      "description": "School or educational institute linked to one administration",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string" },
+        "name": { "type": "string" },
+        "type": { "type": "string", "enum": ["SCHOOL", "INSTITUTE"] },
+        "administrationId": { "type": "string" },
+        "address": { "type": "string" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "name", "type", "administrationId", "address", "isActive", "createdAt", "updatedAt"]
+    },
+    "MonthlyPlan": {
+      "title": "MonthlyPlan",
+      "description": "Monthly supervision plan with optimistic concurrency version",
+      "type": "object",
+      "properties": {
+        "planId": { "type": "string" },
+        "month": { "type": "integer" },
+        "year": { "type": "integer" },
+        "administrationId": { "type": "string" },
+        "supervisorId": { "type": "string" },
+        "status": { "type": "string", "enum": ["DRAFT", "PENDING_APPROVAL", "APPROVED", "IN_PROGRESS", "COMPLETED", "OVERDUE", "CANCELLED"] },
+        "version": { "type": "integer" },
+        "adminNotes": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["planId", "month", "year", "administrationId", "supervisorId", "status", "version", "createdBy", "createdAt", "updatedAt"]
+    },
+    "PlanAssignment": {
+      "title": "PlanAssignment",
+      "description": "School assignment inside a monthly plan",
+      "type": "object",
+      "properties": {
+        "assignmentId": { "type": "string" },
+        "planId": { "type": "string" },
+        "administrationId": { "type": "string" },
+        "supervisorId": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "targetDate": { "type": "integer" },
+        "status": { "type": "string", "enum": ["UPCOMING", "DUE_TODAY", "OVERDUE", "COMPLETED", "EXEMPTED"] },
+        "version": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["assignmentId", "planId", "administrationId", "supervisorId", "schoolId", "targetDate", "status", "version", "updatedAt"]
+    },
+    "PlanHistory": {
+      "title": "PlanHistory",
+      "description": "Immutable audit trail for plan changes",
+      "type": "object",
+      "properties": {
+        "historyId": { "type": "string" },
+        "planId": { "type": "string" },
+        "administrationId": { "type": "string" },
+        "action": { "type": "string" },
+        "performedBy": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["historyId", "planId", "administrationId", "action", "performedBy", "details", "createdAt"]
+    },
+    "Visit": {
+      "title": "Visit",
+      "description": "Immutable supervisor field visit record",
+      "type": "object",
+      "properties": {
+        "visitId": { "type": "string" },
+        "uid": { "type": "string" },
+        "employeeId": { "type": "string" },
+        "supervisorName": { "type": "string" },
+        "administrationId": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "schoolName": { "type": "string" },
+        "planId": { "type": "string" },
+        "assignmentId": { "type": "string" },
+        "visitDate": { "type": "integer" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "gpsAccuracyMeters": { "type": "number" },
+        "googleMapsUrl": { "type": "string" },
+        "notes": { "type": "string" },
+        "status": { "type": "string", "enum": ["SUBMITTED", "APPROVED"] },
+        "isExempted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["visitId", "uid", "employeeId", "supervisorName", "administrationId", "schoolId", "schoolName", "planId", "assignmentId", "visitDate", "latitude", "longitude", "gpsAccuracyMeters", "googleMapsUrl", "notes", "status", "isExempted", "createdAt"]
+    },
+    "ExceptionRequest": {
+      "title": "ExceptionRequest",
+      "description": "Administrative exception request for visiting an unassigned school",
+      "type": "object",
+      "properties": {
+        "exceptionId": { "type": "string" },
+        "supervisorId": { "type": "string" },
+        "administrationId": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "reason": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
+        "approvedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["exceptionId", "supervisorId", "administrationId", "schoolId", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "SystemSettings": {
+      "title": "SystemSettings",
+      "description": "Global configurable administrative policy",
+      "type": "object",
+      "properties": {
+        "requireGeneralAdminPlanApproval": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requireGeneralAdminPlanApproval", "updatedAt"]
+    },
+    "MonthlyPlanLock": {
+      "title": "MonthlyPlanLock",
+      "description": "Deterministic monthly plan uniqueness lock per supervisor/month/year",
+      "type": "object",
+      "properties": {
+        "lockId": { "type": "string" },
+        "planId": { "type": "string" },
+        "administrationId": { "type": "string" },
+        "supervisorId": { "type": "string" },
+        "month": { "type": "integer" },
+        "year": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lockId", "planId", "administrationId", "supervisorId", "month", "year", "active", "updatedAt"]
+    },
+    "PlanAssignmentLock": {
+      "title": "PlanAssignmentLock",
+      "description": "Deterministic assignment uniqueness lock per supervisor/school/day",
+      "type": "object",
+      "properties": {
+        "lockId": { "type": "string" },
+        "assignmentId": { "type": "string" },
+        "administrationId": { "type": "string" },
+        "supervisorId": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "dayKey": { "type": "string" },
+        "targetDate": { "type": "integer" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lockId", "assignmentId", "administrationId", "supervisorId", "schoolId", "dayKey", "targetDate", "active", "updatedAt"]
+    },
+    "AssignmentVisitLock": {
+      "title": "AssignmentVisitLock",
+      "description": "Deterministic assignment visit lock enforcing one active visit per assignment",
+      "type": "object",
+      "properties": {
+        "assignmentId": { "type": "string" },
+        "visitId": { "type": "string" },
+        "administrationId": { "type": "string" },
+        "supervisorId": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["assignmentId", "visitId", "administrationId", "supervisorId", "schoolId", "active", "updatedAt"]
+    },
+    "VisitApproval": {
+      "title": "VisitApproval",
+      "description": "Administrative visit approval or rejection record",
+      "type": "object",
+      "properties": {
+        "visitId": { "type": "string" },
+        "assignmentId": { "type": "string" },
+        "planId": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "supervisorId": { "type": "string" },
+        "administrationId": { "type": "string" },
+        "decision": { "type": "string", "enum": ["APPROVED", "REJECTED"] },
+        "notes": { "type": "string" },
+        "approvedBy": { "type": "string" },
+        "approvedByUid": { "type": "string" },
+        "approvedByRole": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["visitId", "assignmentId", "planId", "schoolId", "supervisorId", "administrationId", "decision", "approvedBy", "approvedByUid", "approvedByRole", "createdAt"]
+    },
+    "PlanSchoolLock": {
+      "title": "PlanSchoolLock",
+      "description": "Deterministic plan-level lock enforcing one institute/school per monthly plan regardless of assignment status",
+      "type": "object",
+      "properties": {
+        "lockId": { "type": "string" },
+        "assignmentId": { "type": "string" },
+        "planId": { "type": "string" },
+        "administrationId": { "type": "string" },
+        "supervisorId": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lockId", "assignmentId", "planId", "administrationId", "supervisorId", "schoolId", "active", "updatedAt"]
+    },
+    "ServerTimeProbe": {
+      "title": "ServerTimeProbe",
+      "description": "Per-supervisor server-time confirmation document using Firestore request.time",
+      "type": "object",
+      "properties": {
+        "employeeId": { "type": "string" },
+        "uid": { "type": "string" },
+        "probedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["employeeId", "uid", "probedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{employeeId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Staff user documents keyed by normalized employeeId"
+    },
+    "/administrations/{administrationId}": {
+      "schema": { "$ref": "#/entities/Administration" },
+      "description": "Educational administrations"
+    },
+    "/schools/{schoolId}": {
+      "schema": { "$ref": "#/entities/School" },
+      "description": "Schools and educational institutes"
+    },
+    "/monthly_plans/{planId}": {
+      "schema": { "$ref": "#/entities/MonthlyPlan" },
+      "description": "Monthly supervision plans"
+    },
+    "/plan_assignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/PlanAssignment" },
+      "description": "Assignments linking supervisors and schools"
+    },
+    "/plan_history/{historyId}": {
+      "schema": { "$ref": "#/entities/PlanHistory" },
+      "description": "Immutable plan modification history"
+    },
+    "/visits/{visitId}": {
+      "schema": { "$ref": "#/entities/Visit" },
+      "description": "Field visit records"
+    },
+    "/exception_requests/{exceptionId}": {
+      "schema": { "$ref": "#/entities/ExceptionRequest" },
+      "description": "Visit exception requests"
+    },
+    "/system_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SystemSettings" },
+      "description": "Global system configuration"
+    },
+    "/monthly_plan_locks/{lockId}": {
+      "schema": { "$ref": "#/entities/MonthlyPlanLock" },
+      "description": "Uniqueness locks for monthly plans"
+    },
+    "/plan_assignment_locks/{lockId}": {
+      "schema": { "$ref": "#/entities/PlanAssignmentLock" },
+      "description": "Uniqueness locks for plan assignments"
+    },
+    "/assignment_visit_locks/{assignmentId}": {
+      "schema": { "$ref": "#/entities/AssignmentVisitLock" },
+      "description": "Uniqueness visit locks for plan assignments"
+    },
+    "/visit_approvals/{visitId}": {
+      "schema": { "$ref": "#/entities/VisitApproval" },
+      "description": "Visit approval and rejection records"
+    },
+    "/plan_school_locks/{lockId}": {
+      "schema": { "$ref": "#/entities/PlanSchoolLock" },
+      "description": "Plan-level uniqueness locks enforcing one school/institute per monthly plan"
+    },
+    "/server_time_probes/{employeeId}": {
+      "schema": { "$ref": "#/entities/ServerTimeProbe" },
+      "description": "Dedicated request.time confirmation probes per supervisor"
+    }
+  }
+}
