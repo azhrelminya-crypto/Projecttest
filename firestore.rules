@@ -539,15 +539,18 @@ service cloud.firestore {
     function hasActiveMonthlyPlanLockAfter(data, planId) {
       let expectedId = expectedMonthlyPlanLockId(data);
       let mpPath = /databases/$(database)/documents/monthly_plan_locks/$(expectedId);
-      let mpAfter = getAfter(mpPath).data;
       return existsAfter(mpPath)
-        && mpAfter.lockId == expectedId
-        && mpAfter.planId == planId
-        && mpAfter.administrationId == data.administrationId
-        && mpAfter.supervisorId == data.supervisorId
-        && mpAfter.month == data.month
-        && mpAfter.year == data.year
-        && mpAfter.active == true;
+        && hasValidMonthlyPlanLockDataAfter(getAfter(mpPath).data, expectedId, planId, data);
+    }
+
+    function hasValidMonthlyPlanLockDataAfter(mp, expectedId, planId, data) {
+      return mp.lockId == expectedId
+        && mp.planId == planId
+        && mp.administrationId == data.administrationId
+        && mp.supervisorId == data.supervisorId
+        && mp.month == data.month
+        && mp.year == data.year
+        && mp.active == true;
     }
 
     function canCreateMonthlyPlan(data, planId) {
@@ -578,10 +581,12 @@ service cloud.firestore {
     function hasReleasedOldMonthlyPlanLockAfter(ex) {
       let oldId = expectedMonthlyPlanLockId(ex);
       let oldPath = /databases/$(database)/documents/monthly_plan_locks/$(oldId);
-      let oldAfter = getAfter(oldPath).data;
       return !existsAfter(oldPath)
-        || oldAfter.planId != ex.planId
-        || oldAfter.active == false;
+        || isReleasedMonthlyPlanLockDataAfter(getAfter(oldPath).data, ex.planId);
+    }
+
+    function isReleasedMonthlyPlanLockDataAfter(oldMp, planId) {
+      return oldMp.planId != planId || oldMp.active == false;
     }
 
     function canUpdateMonthlyPlan(data, ex, planId) {
@@ -631,84 +636,101 @@ service cloud.firestore {
     }
 
     // 5. Plan Assignments (Enforces relational integrity: regular single-admin OR Zone cross-admin institute-only)
+    function isValidAssignmentCompletionDoc(appAfter, data, assignmentId) {
+      return appAfter.decision == 'APPROVED'
+        && appAfter.assignmentId == assignmentId
+        && appAfter.visitId == data.completedVisitId;
+    }
+
     function isValidAssignmentCompletion(data, ex, assignmentId) {
       let appPath = /databases/$(database)/documents/visit_approvals/$(data.completedVisitId);
-      let appAfter = getAfter(appPath).data;
       return data.schoolId == ex.schoolId
         && data.supervisorId == ex.supervisorId
         && ('completedVisitId' in data)
         && isValidId(data.completedVisitId)
         && !exists(appPath)
         && existsAfter(appPath)
-        && appAfter.decision == 'APPROVED'
-        && appAfter.assignmentId == assignmentId
-        && appAfter.visitId == data.completedVisitId;
+        && isValidAssignmentCompletionDoc(getAfter(appPath).data, data, assignmentId);
     }
 
     function planSchoolLockId(planId, schoolId) {
       return 'pslock:' + planId + ':' + schoolId;
     }
 
+    function hasValidPlanSchoolLockDataAfter(ps, expectedId, data, assignmentId) {
+      return ps.lockId == expectedId
+        && ps.assignmentId == assignmentId
+        && ps.planId == data.planId
+        && ps.schoolId == data.schoolId
+        && ps.administrationId == data.administrationId
+        && ps.supervisorId == data.supervisorId
+        && ps.active == true;
+    }
+
     function hasActivePlanSchoolLockAfter(data, assignmentId) {
       let expectedId = planSchoolLockId(data.planId, data.schoolId);
       let psPath = /databases/$(database)/documents/plan_school_locks/$(expectedId);
-      let psAfter = getAfter(psPath).data;
       return existsAfter(psPath)
-        && psAfter.lockId == expectedId
-        && psAfter.assignmentId == assignmentId
-        && psAfter.planId == data.planId
-        && psAfter.schoolId == data.schoolId
-        && psAfter.administrationId == data.administrationId
-        && psAfter.supervisorId == data.supervisorId
-        && psAfter.active == true;
+        && hasValidPlanSchoolLockDataAfter(getAfter(psPath).data, expectedId, data, assignmentId);
     }
 
-    function expectedAssignmentLockId(data) {
+    function expectedAssignmentLockIdForDayKey(data, dayKey) {
       return 'aslock_' + hashing.sha256(
-        data.administrationId + '|' + data.supervisorId.lower() + '|' + data.schoolId + '|' + formatUtcDayKey(data.targetDate)
+        data.administrationId + '|' + data.supervisorId.lower() + '|' + data.schoolId + '|' + dayKey
       ).toHexString().lower()[0:48];
     }
 
-    function hasActiveAssignmentLockAfter(data, assignmentId) {
-      let expectedId = expectedAssignmentLockId(data);
+    function expectedAssignmentLockId(data) {
+      return expectedAssignmentLockIdForDayKey(data, formatUtcDayKey(data.targetDate));
+    }
+
+    function hasValidAssignmentLockDataAfter(al, expectedId, data, assignmentId) {
+      return al.lockId == expectedId
+        && al.assignmentId == assignmentId
+        && al.administrationId == data.administrationId
+        && al.supervisorId == data.supervisorId
+        && al.schoolId == data.schoolId
+        && al.targetDate == data.targetDate
+        && al.active == true;
+    }
+
+    function hasActiveAssignmentLockForDayKeyAfter(data, dayKey, assignmentId) {
+      let expectedId = expectedAssignmentLockIdForDayKey(data, dayKey);
       let alPath = /databases/$(database)/documents/plan_assignment_locks/$(expectedId);
-      let alAfter = getAfter(alPath).data;
       return existsAfter(alPath)
-        && alAfter.lockId == expectedId
-        && alAfter.assignmentId == assignmentId
-        && alAfter.administrationId == data.administrationId
-        && alAfter.supervisorId == data.supervisorId
-        && alAfter.schoolId == data.schoolId
-        && alAfter.targetDate == data.targetDate
-        && alAfter.active == true;
+        && hasValidAssignmentLockDataAfter(getAfter(alPath).data, expectedId, data, assignmentId);
+    }
+
+    function hasActiveAssignmentLockAfter(data, assignmentId) {
+      return hasActiveAssignmentLockForDayKeyAfter(data, formatUtcDayKey(data.targetDate), assignmentId);
     }
 
     function canCreatePlanAssignment(data, assignmentId) {
       let empId = callerEmployeeId();
       let uPath = /databases/$(database)/documents/users/$(empId);
-      let u = get(uPath).data;
       let pPath = /databases/$(database)/documents/monthly_plans/$(data.planId);
       let sPath = /databases/$(database)/documents/schools/$(data.schoolId);
       let supPath = /databases/$(database)/documents/users/$(data.supervisorId);
+      let u = get(uPath).data;
       let pDoc = getAfter(pPath).data;
       let sDoc = get(sPath).data;
       let supDoc = get(supPath).data;
       let isZone = pDoc.administrationId == minyaZoneId();
       return hasValidInternalEmail()
-        && exists(uPath)
-        && isActiveApprovedUser(u)
         && isValidPlanAssignmentDoc(data, assignmentId)
         && data.administrationId != minyaZoneId()
         && data.version == 1
         && data.status != 'COMPLETED'
         && !('completedVisitId' in data)
+        && exists(uPath)
+        && isActiveApprovedUser(u)
         && existsAfter(pPath)
-        && exists(sPath)
-        && exists(supPath)
         && pDoc.supervisorId == data.supervisorId
         && !(pDoc.status in ['CANCELLED', 'COMPLETED'])
+        && exists(sPath)
         && sDoc.administrationId == data.administrationId
         && sDoc.isActive == true
+        && exists(supPath)
         && supDoc.isActive == true
         && supDoc.isApproved == true
         && (
@@ -739,101 +761,143 @@ service cloud.firestore {
         && data.keys().hasOnly(['assignmentId', 'planId', 'administrationId', 'supervisorId', 'schoolId', 'targetDate', 'status', 'version', 'updatedAt']);
     }
 
+    function isReleasedAssignmentOrSchoolLockDataAfter(oldLock, assignmentId) {
+      return oldLock.assignmentId != assignmentId
+        || oldLock.active == false;
+    }
+
     function hasReleasedOldPlanSchoolLockAfter(ex, assignmentId) {
-      let oldId = planSchoolLockId(ex.planId, ex.schoolId);
-      let oldPath = /databases/$(database)/documents/plan_school_locks/$(oldId);
-      let oldAfter = getAfter(oldPath).data;
-      return !existsAfter(oldPath)
-        || oldAfter.assignmentId != assignmentId
-        || oldAfter.active == false;
+      let oldPsPath = /databases/$(database)/documents/plan_school_locks/$(planSchoolLockId(ex.planId, ex.schoolId));
+      return !existsAfter(oldPsPath)
+        || isReleasedAssignmentOrSchoolLockDataAfter(getAfter(oldPsPath).data, assignmentId);
     }
 
     function hasReleasedOldAssignmentLockAfter(ex, assignmentId) {
-      let oldId = expectedAssignmentLockId(ex);
-      let oldPath = /databases/$(database)/documents/plan_assignment_locks/$(oldId);
-      let oldAfter = getAfter(oldPath).data;
-      return !existsAfter(oldPath)
-        || oldAfter.assignmentId != assignmentId
-        || oldAfter.active == false;
+      let oldAlPath = /databases/$(database)/documents/plan_assignment_locks/$(expectedAssignmentLockId(ex));
+      return !existsAfter(oldAlPath)
+        || isReleasedAssignmentOrSchoolLockDataAfter(getAfter(oldAlPath).data, assignmentId);
     }
 
-    function hasValidPlanAssignmentUpdateLocks(data, ex, assignmentId) {
-      let schoolChanged = data.schoolId != ex.schoolId;
-      let asLockIdentityChanged = schoolChanged
-        || data.supervisorId != ex.supervisorId
-        || data.targetDate != ex.targetDate;
-      let asLockIdChanged = expectedAssignmentLockId(data) != expectedAssignmentLockId(ex);
-      let leavingExempted = ex.status == 'EXEMPTED' && data.status != 'EXEMPTED';
-      let enteringExempted = ex.status != 'EXEMPTED' && data.status == 'EXEMPTED';
-      return hasActivePlanSchoolLockAfter(data, assignmentId)
-        && (!schoolChanged || hasReleasedOldPlanSchoolLockAfter(ex, assignmentId))
-        && (data.status == 'EXEMPTED' || !(asLockIdentityChanged || leavingExempted) || hasActiveAssignmentLockAfter(data, assignmentId))
-        && (ex.status == 'EXEMPTED' || !(asLockIdChanged || enteringExempted) || hasReleasedOldAssignmentLockAfter(ex, assignmentId));
+    function hasValidPlanSchoolUpdateLock(data, ex, assignmentId) {
+      return data.schoolId == ex.schoolId
+        ? true
+        : (hasActivePlanSchoolLockAfter(data, assignmentId)
+          && hasReleasedOldPlanSchoolLockAfter(ex, assignmentId));
     }
 
-    function canUpdatePlanAssignment(data, ex, assignmentId) {
-      let empId = callerEmployeeId();
-      let uPath = /databases/$(database)/documents/users/$(empId);
-      let u = get(uPath).data;
-      let pPath = /databases/$(database)/documents/monthly_plans/$(ex.planId);
-      let sPath = /databases/$(database)/documents/schools/$(data.schoolId);
-      let supPath = /databases/$(database)/documents/users/$(data.supervisorId);
-      let pDoc = get(pPath).data;
-      let sDoc = get(sPath).data;
-      let supDoc = get(supPath).data;
-      let isCompleting = data.status == 'COMPLETED';
-      return hasValidInternalEmail()
-        && exists(uPath)
-        && isActiveApprovedUser(u)
+    function hasReleasedOldAssignmentLockForDayKeyAfter(ex, oldDayKey, assignmentId) {
+      let oldAlPath = /databases/$(database)/documents/plan_assignment_locks/$(expectedAssignmentLockIdForDayKey(ex, oldDayKey));
+      return !existsAfter(oldAlPath)
+        || isReleasedAssignmentOrSchoolLockDataAfter(getAfter(oldAlPath).data, assignmentId);
+    }
+
+    function hasValidAssignmentUpdateLockSameDay(data, ex, assignmentId) {
+      let dayKey = formatUtcDayKey(data.targetDate);
+      return hasActiveAssignmentLockForDayKeyAfter(data, dayKey, assignmentId)
+        && hasReleasedOldAssignmentLockForDayKeyAfter(ex, dayKey, assignmentId);
+    }
+
+    function hasValidAssignmentUpdateLockDiffDay(data, ex, assignmentId, sameIdentity) {
+      let newDayKey = formatUtcDayKey(data.targetDate);
+      let oldDayKey = formatUtcDayKey(ex.targetDate);
+      return hasActiveAssignmentLockForDayKeyAfter(data, newDayKey, assignmentId)
+        && ((sameIdentity && newDayKey == oldDayKey)
+          || hasReleasedOldAssignmentLockForDayKeyAfter(ex, oldDayKey, assignmentId));
+    }
+
+    function hasValidAssignmentUpdateLock(data, ex, assignmentId) {
+      let sameIdentity = data.schoolId == ex.schoolId && data.supervisorId == ex.supervisorId;
+      let sameTargetDate = data.targetDate == ex.targetDate;
+      return data.status == 'EXEMPTED'
+        ? (ex.status == 'EXEMPTED' || hasReleasedOldAssignmentLockAfter(ex, assignmentId))
+        : (ex.status == 'EXEMPTED'
+            ? hasActiveAssignmentLockAfter(data, assignmentId)
+            : (sameIdentity && sameTargetDate
+                ? true
+                : (sameTargetDate
+                    ? hasValidAssignmentUpdateLockSameDay(data, ex, assignmentId)
+                    : hasValidAssignmentUpdateLockDiffDay(data, ex, assignmentId, sameIdentity))));
+    }
+
+    function isValidPlanAssignmentUpdatePayload(data, ex, assignmentId) {
+      return request.auth != null
+        && data.version is int && data.version >= 1
+        && data.version == ex.version + 1
+        && ex.status != 'COMPLETED'
         && data.administrationId == ex.administrationId
         && data.assignmentId == ex.assignmentId
+        && data.assignmentId == assignmentId
         && data.planId == ex.planId
-        && ex.status != 'COMPLETED'
-        && data.version == ex.version + 1
-        && isValidPlanAssignmentDoc(data, assignmentId)
-        && data.administrationId != minyaZoneId()
-        && exists(pPath)
-        && exists(sPath)
-        && exists(supPath)
-        && pDoc.supervisorId == data.supervisorId
-        && sDoc.administrationId == data.administrationId
-        && (isCompleting || sDoc.isActive == true)
-        && (isCompleting || (supDoc.isActive == true && supDoc.isApproved == true))
-        && (
-          (
-            pDoc.administrationId != minyaZoneId()
+        && data.administrationId != 'MINYA_AZHARI_ZONE'
+        && isValidNormalizedEmployeeId(data.supervisorId)
+        && isValidId(data.schoolId)
+        && data.targetDate is int && data.targetDate > 0
+        && data.status in ['UPCOMING', 'DUE_TODAY', 'OVERDUE', 'COMPLETED', 'EXEMPTED']
+        && data.updatedAt is timestamp && data.updatedAt <= request.time
+        && data.diff(ex).affectedKeys().hasOnly(['schoolId', 'supervisorId', 'targetDate', 'status', 'version', 'completedVisitId', 'updatedAt']);
+    }
+
+    function isValidPlanAssignmentUpdateActors(data, ex, u, pDoc, supDoc, isZone, isCompleting) {
+      let admPath = /databases/$(database)/documents/administrations/$(data.administrationId);
+      return (
+          (!isZone
             && pDoc.administrationId == data.administrationId
             && supDoc.role == 'SUPERVISOR'
-            && supDoc.administrationId == data.administrationId
-            && (u.role == 'GENERAL_ADMIN' || (u.role == 'ADMINISTRATION_MANAGER' && u.administrationId == ex.administrationId))
-          ) || (
-            pDoc.administrationId == minyaZoneId()
-            && (isCompleting || isActiveEducationalAdminChecked(data.administrationId))
-            && sDoc.type == 'INSTITUTE'
+            && supDoc.administrationId == data.administrationId) ||
+          (isZone
+            && (isCompleting || (exists(admPath) && get(admPath).data.isActive == true))
             && supDoc.role == 'GENERAL_SUPERVISOR'
-            && supDoc.administrationId == minyaZoneId()
-            && (
-              u.role == 'GENERAL_ADMIN' ||
-              (u.role == 'GENERAL_SUPERVISOR'
-                && ex.supervisorId == u.employeeId
-                && pDoc.supervisorId == u.employeeId
-                && pDoc.status in ['DRAFT', 'PENDING_APPROVAL']
-                && data.supervisorId == u.employeeId
-                && !isCompleting) ||
-              (u.role == 'ADMINISTRATION_MANAGER'
-                && u.administrationId == ex.administrationId
-                && isCompleting)
-            )
-          )
+            && supDoc.administrationId == 'MINYA_AZHARI_ZONE')
         )
+        && (
+          (u.role == 'GENERAL_ADMIN' && u.administrationId == 'ALL') ||
+          (u.role == 'ADMINISTRATION_MANAGER' && u.administrationId == ex.administrationId && (!isZone || isCompleting)) ||
+          (isZone
+            && !isCompleting
+            && u.role == 'GENERAL_SUPERVISOR'
+            && u.administrationId == 'MINYA_AZHARI_ZONE'
+            && ex.supervisorId == u.employeeId
+            && pDoc.status in ['DRAFT', 'PENDING_APPROVAL']
+            && data.supervisorId == u.employeeId)
+        );
+    }
+
+    function canUpdatePlanAssignmentChecked(data, ex, assignmentId, uPath) {
+      let u = get(uPath).data;
+      let pPath = /databases/$(database)/documents/monthly_plans/$(ex.planId);
+      let pDoc = get(pPath).data;
+      let sPath = /databases/$(database)/documents/schools/$(data.schoolId);
+      let sDoc = get(sPath).data;
+      let supPath = /databases/$(database)/documents/users/$(data.supervisorId);
+      let supDoc = get(supPath).data;
+      let isCompleting = data.status == 'COMPLETED';
+      let isZone = pDoc.administrationId == 'MINYA_AZHARI_ZONE';
+      return exists(uPath)
+        && u.uid == request.auth.uid
+        && u.isActive == true
+        && u.isApproved == true
+        && exists(pPath)
+        && pDoc.supervisorId == data.supervisorId
+        && exists(sPath)
+        && sDoc.administrationId == data.administrationId
+        && (isCompleting || sDoc.isActive == true)
+        && (!isZone || sDoc.type == 'INSTITUTE')
+        && exists(supPath)
+        && (isCompleting || (supDoc.isActive == true && supDoc.isApproved == true))
+        && isValidPlanAssignmentUpdateActors(data, ex, u, pDoc, supDoc, isZone, isCompleting)
         && (
           (!isCompleting
             && !(pDoc.status in ['CANCELLED', 'COMPLETED'])
             && !('completedVisitId' in data)
-            && hasValidPlanAssignmentUpdateLocks(data, ex, assignmentId)) ||
+            && hasValidAssignmentUpdateLock(data, ex, assignmentId)
+            && hasValidPlanSchoolUpdateLock(data, ex, assignmentId)) ||
           (isCompleting && isValidAssignmentCompletion(data, ex, assignmentId))
-        )
-        && data.diff(ex).affectedKeys().hasOnly(['schoolId', 'supervisorId', 'targetDate', 'status', 'version', 'completedVisitId', 'updatedAt']);
+        );
+    }
+
+    function canUpdatePlanAssignment(data, ex, assignmentId) {
+      return isValidPlanAssignmentUpdatePayload(data, ex, assignmentId)
+        && canUpdatePlanAssignmentChecked(data, ex, assignmentId, callerUserPath());
     }
 
     match /plan_assignments/{assignmentId} {
@@ -891,13 +955,9 @@ service cloud.firestore {
       return lockId is string && lockId.matches('^mplock_[a-f0-9]{48}$');
     }
 
-    function twoDigit(n) {
-      return n < 10 ? ('0' + string(n)) : string(n);
-    }
-
     function formatUtcDayKey(millis) {
       let t = timestamp.value(millis);
-      return string(t.year()) + '-' + twoDigit(t.month()) + '-' + twoDigit(t.day());
+      return string(t.year()) + '-' + string(100 + t.month())[1:3] + '-' + string(100 + t.day())[1:3];
     }
 
     // Firestore Rules has no IANA tzdata for Africa/Cairo DST.
@@ -938,25 +998,31 @@ service cloud.firestore {
 
     function canClaimAssignmentLock(data) {
       let aPath = /databases/$(database)/documents/plan_assignments/$(data.assignmentId);
-      let aAfter = getAfter(aPath);
-      let pPath = /databases/$(database)/documents/monthly_plans/$(aAfter.data.planId);
-      let pAfter = getAfter(pPath);
-      let u = callerUser();
       return existsAfter(aPath)
-        && existsAfter(pPath)
-        && aAfter.data.assignmentId == data.assignmentId
-        && aAfter.data.administrationId == data.administrationId
-        && aAfter.data.supervisorId == data.supervisorId
-        && aAfter.data.schoolId == data.schoolId
-        && aAfter.data.targetDate == data.targetDate
-        && pAfter.data.supervisorId == data.supervisorId
-        && aAfter.data.status != 'EXEMPTED'
-        && pAfter.data.status != 'CANCELLED'
+        && canClaimAssignmentLockWithAssignment(data, getAfter(aPath).data);
+    }
+
+    function canClaimAssignmentLockWithAssignment(data, aAfter) {
+      let pPath = /databases/$(database)/documents/monthly_plans/$(aAfter.planId);
+      let u = callerUser();
+      return existsAfter(pPath)
+        && aAfter.assignmentId == data.assignmentId
+        && aAfter.administrationId == data.administrationId
+        && aAfter.supervisorId == data.supervisorId
+        && aAfter.schoolId == data.schoolId
+        && aAfter.targetDate == data.targetDate
+        && aAfter.status != 'EXEMPTED'
+        && isValidClaimAssignmentLockPlan(data, getAfter(pPath).data, u);
+    }
+
+    function isValidClaimAssignmentLockPlan(data, pAfter, u) {
+      return pAfter.supervisorId == data.supervisorId
+        && pAfter.status != 'CANCELLED'
         && (
           u.role != 'GENERAL_SUPERVISOR' ||
-          (pAfter.data.administrationId == minyaZoneId()
-            && pAfter.data.supervisorId == u.employeeId
-            && pAfter.data.status in ['DRAFT', 'PENDING_APPROVAL'])
+          (pAfter.administrationId == minyaZoneId()
+            && pAfter.supervisorId == u.employeeId
+            && pAfter.status in ['DRAFT', 'PENDING_APPROVAL'])
         );
     }
 
@@ -1061,14 +1127,17 @@ service cloud.firestore {
 
     function canClaimMonthlyPlanLock(data) {
       let pPath = /databases/$(database)/documents/monthly_plans/$(data.planId);
-      let pAfter = getAfter(pPath);
       return existsAfter(pPath)
-        && pAfter.data.planId == data.planId
-        && pAfter.data.administrationId == data.administrationId
-        && pAfter.data.supervisorId == data.supervisorId
-        && pAfter.data.month == data.month
-        && pAfter.data.year == data.year
-        && pAfter.data.status != 'CANCELLED';
+        && isValidClaimMonthlyPlanLockData(getAfter(pPath).data, data);
+    }
+
+    function isValidClaimMonthlyPlanLockData(pAfter, data) {
+      return pAfter.planId == data.planId
+        && pAfter.administrationId == data.administrationId
+        && pAfter.supervisorId == data.supervisorId
+        && pAfter.month == data.month
+        && pAfter.year == data.year
+        && pAfter.status != 'CANCELLED';
     }
 
     function canOverwriteExistingMonthlyPlanLock(ex, data) {

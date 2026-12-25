@@ -7,6 +7,7 @@ import com.example.domain.model.OrgConstants
 import com.example.domain.model.PlanAssignment
 import com.example.domain.model.PlanAssignmentStatus
 import com.example.domain.model.PlanHistory
+import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.domain.model.isAnySupervisor
 import com.example.domain.repository.AuthSessionProvider
@@ -651,8 +652,11 @@ class MonthlyPlanRemoteDataSource internal constructor(
         details: String = "تحديث الخطة الشهرية",
         historyId: String? = null
     ): Result<MonthlyPlan> {
+        var verifiedCaller: User? = null
+        var transactionStarted = false
         return try {
             val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            verifiedCaller = caller
             if (caller.role == UserRole.GENERAL_SUPERVISOR) {
                 if (plan.administrationId != OrgConstants.MINYA_AZHARI_ZONE_ID ||
                     plan.supervisorId != caller.employeeId
@@ -683,6 +687,46 @@ class MonthlyPlanRemoteDataSource internal constructor(
             val newPlanLockId = PlanFirestoreSupport.getMonthlyPlanLockId(plan.administrationId, plan.supervisorId, plan.year, plan.month)
             val newPlanLockPayload = PlanFirestoreSupport.buildMonthlyPlanLockClaimPayload(newPlanLockId, plan)
 
+            val isGeneralSupervisor = caller.role == UserRole.GENERAL_SUPERVISOR
+            val preflightOldPlanLockId: String?
+            val preflightOldPlanLock: RawMonthlyPlanLockDocument?
+            if (isGeneralSupervisor) {
+                val preflightExistingRaw = gateway.listMonthlyPlanDocuments(
+                    administrationId = OrgConstants.MINYA_AZHARI_ZONE_ID,
+                    supervisorId = caller.employeeId
+                ).firstOrNull { it.planId == plan.planId }
+                    ?: throw PlanRemoteConflictException("الخطة الشهرية المطلوب تحديثها غير موجودة على الخادم.")
+                val preflightExisting = PlanFirestoreSupport.mapDocumentToMonthlyPlan(preflightExistingRaw)
+                    ?: throw PlanRemoteValidationException(
+                        message = "بيانات الخطة الحالية على الخادم غير مكتملة.",
+                        validationErrors = listOf(PlanValidationError.INCOMPLETE_LEGACY_RECORD)
+                    )
+                if (preflightExisting.administrationId != plan.administrationId) {
+                    throw PlanRemotePermissionException("لا يمكن نقل الخطة الشهرية إلى إدارة تعليمية أخرى.")
+                }
+                val calcOldPlanLockId = PlanFirestoreSupport.getMonthlyPlanLockId(
+                    preflightExisting.administrationId,
+                    preflightExisting.supervisorId,
+                    preflightExisting.year,
+                    preflightExisting.month
+                )
+                val needOldLockPreflight = calcOldPlanLockId != newPlanLockId || plan.status == MonthlyPlanStatus.CANCELLED
+                preflightOldPlanLockId = calcOldPlanLockId
+                preflightOldPlanLock = if (needOldLockPreflight) {
+                    gateway.findMonthlyPlanLockForOwner(
+                        lockId = calcOldPlanLockId,
+                        administrationId = preflightExisting.administrationId,
+                        supervisorId = preflightExisting.supervisorId
+                    )
+                } else {
+                    null
+                }
+            } else {
+                preflightOldPlanLockId = null
+                preflightOldPlanLock = null
+            }
+
+            transactionStarted = true
             val updatedPlan = gateway.runTransaction { tx ->
                 val existingRaw = tx.getMonthlyPlan(plan.planId)
                     ?: throw PlanRemoteConflictException("الخطة الشهرية المطلوب تحديثها غير موجودة على الخادم.")
@@ -716,7 +760,7 @@ class MonthlyPlanRemoteDataSource internal constructor(
                     throw PlanRemoteValidationException(transitionValidation.message, transitionValidation.errors)
                 }
 
-                val skipEmptyReads = caller.role == UserRole.GENERAL_SUPERVISOR
+                val skipEmptyReads = isGeneralSupervisor
                 if (!skipEmptyReads && tx.getPlanHistory(effectiveHistoryId) != null) {
                     throw PlanRemoteConflictException("سجل التغييرات بالمعرّف '$effectiveHistoryId' موجود مسبقًا.")
                 }
@@ -727,11 +771,15 @@ class MonthlyPlanRemoteDataSource internal constructor(
                     existing.year,
                     existing.month
                 )
-                val needOldLockForRelease = oldPlanLockId != newPlanLockId || plan.status == MonthlyPlanStatus.CANCELLED
-                val existingOldLock = if (!skipEmptyReads || needOldLockForRelease) {
-                    tx.getMonthlyPlanLock(oldPlanLockId)
+                if (isGeneralSupervisor && oldPlanLockId != preflightOldPlanLockId) {
+                    throw PlanRemoteConflictException(
+                        "تغيرت بيانات الخطة أو قفلها أثناء المعالجة؛ يرجى إعادة المحاولة."
+                    )
+                }
+                val existingOldLock = if (isGeneralSupervisor) {
+                    preflightOldPlanLock
                 } else {
-                    null
+                    tx.getMonthlyPlanLock(oldPlanLockId)
                 }
 
                 if (!skipEmptyReads && plan.status != MonthlyPlanStatus.CANCELLED) {
@@ -832,7 +880,55 @@ class MonthlyPlanRemoteDataSource internal constructor(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, "${PlanFirestoreSupport.COLLECTION_MONTHLY_PLANS}/${plan.planId}")
+            val caller = verifiedCaller
+            if (transactionStarted && caller != null && PlanFirestoreSupport.isPermissionDeniedFirestoreException(e)) {
+                val conflictEx = recheckMonthlyPlanVersionConflict(caller, plan.planId, expectedVersion, e)
+                if (conflictEx != null) {
+                    return Result.failure(conflictEx)
+                }
+            }
             Result.failure(PlanFirestoreSupport.mapSanitizedException(e, "الخطة الشهرية"))
+        }
+    }
+
+    private suspend fun recheckMonthlyPlanVersionConflict(
+        caller: User,
+        planId: String,
+        expectedVersion: Int,
+        originalError: Throwable
+    ): PlanRemoteConflictException? {
+        if (caller.role !in setOf(UserRole.GENERAL_ADMIN, UserRole.ADMINISTRATION_MANAGER, UserRole.GENERAL_SUPERVISOR)) {
+            return null
+        }
+        val raw = try {
+            if (caller.role == UserRole.GENERAL_SUPERVISOR) {
+                gateway.listMonthlyPlanDocuments(
+                    administrationId = OrgConstants.MINYA_AZHARI_ZONE_ID,
+                    supervisorId = caller.employeeId
+                ).firstOrNull { it.planId == planId }
+            } else {
+                gateway.getMonthlyPlanDocument(planId)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+        val serverPlan = raw?.let(PlanFirestoreSupport::mapDocumentToMonthlyPlan) ?: return null
+        val scopeMatches = when (caller.role) {
+            UserRole.GENERAL_ADMIN -> true
+            UserRole.ADMINISTRATION_MANAGER -> serverPlan.administrationId == caller.administrationId
+            UserRole.GENERAL_SUPERVISOR -> serverPlan.administrationId == OrgConstants.MINYA_AZHARI_ZONE_ID &&
+                serverPlan.supervisorId == caller.employeeId
+            UserRole.SUPERVISOR -> false
+        }
+        return if (scopeMatches && serverPlan.version != expectedVersion) {
+            PlanRemoteConflictException(
+                "تم تعديل الخطة الشهرية من جلسة أخرى؛ الإصدار الحالي (${serverPlan.version}) لا يطابق المتوقع ($expectedVersion).",
+                originalError
+            )
+        } else {
+            null
         }
     }
 

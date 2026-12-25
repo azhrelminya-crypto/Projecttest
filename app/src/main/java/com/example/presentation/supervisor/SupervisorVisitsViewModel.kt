@@ -4,6 +4,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.location.DeviceLocationProvider
 import com.example.data.location.LocationAcquisitionResult
+import com.example.data.remote.PlanRemoteNetworkException
+import com.example.data.remote.PlanRemotePermissionException
 import com.example.domain.model.MonthlyPlan
 import com.example.domain.model.MonthlyPlanStatus
 import com.example.domain.model.OrgConstants
@@ -32,6 +34,8 @@ import com.example.domain.usecase.SaveVisitUseCase
 import com.example.domain.usecase.SyncPendingVisitsUseCase
 import com.example.security.PlanValidator
 import com.example.security.VisitValidator
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,6 +57,7 @@ data class SupervisorVisitsUiState(
     val isSyncing: Boolean = false,
     val isTrustedServerTimeSupported: Boolean = false,
     val errorMessage: String? = null,
+    val isRefreshError: Boolean = false,
     val successMessage: String? = null,
     val syncStatusMessage: String? = null,
     // Record visit dialog
@@ -72,7 +77,8 @@ data class SupervisorVisitsUiState(
     val isPermissionDenied: Boolean = false,
     val isPermissionPermanentlyDenied: Boolean = false,
     // Detail modal
-    val selectedVisitForDetail: Visit? = null
+    val selectedVisitForDetail: Visit? = null,
+    val visitApprovalsByVisitId: Map<String, VisitApproval> = emptyMap()
 )
 
 class SupervisorVisitsViewModel(
@@ -156,14 +162,16 @@ class SupervisorVisitsViewModel(
             supervisionRepository.observeVisitApprovals().collect { list ->
                 val scopedApprovals = list.filter {
                     if (isGeneralSupervisor) {
-                        it.supervisorId == currentUser.employeeId &&
+                        it.supervisorId.equals(currentUser.employeeId, ignoreCase = true) &&
                             PlanValidator.isValidEducationalAdministrationId(it.administrationId)
                     } else {
                         it.administrationId == currentUser.administrationId &&
-                            it.supervisorId == currentUser.employeeId
+                            it.supervisorId.equals(currentUser.employeeId, ignoreCase = true)
                     }
                 }
                 allApprovals = scopedApprovals
+                val approvalsMap = scopedApprovals.associateBy { it.visitId }
+                _uiState.update { it.copy(visitApprovalsByVisitId = approvalsMap) }
                 recomputeEligibleAssignments()
             }
         }
@@ -382,7 +390,14 @@ class SupervisorVisitsViewModel(
     }
 
     fun clearMessages() {
-        _uiState.update { it.copy(errorMessage = null, successMessage = null, syncStatusMessage = null) }
+        _uiState.update {
+            it.copy(
+                errorMessage = null,
+                isRefreshError = if (it.visits.isEmpty()) it.isRefreshError else false,
+                successMessage = null,
+                syncStatusMessage = null
+            )
+        }
     }
 
     fun onShowPermissionRationale() {
@@ -616,7 +631,7 @@ class SupervisorVisitsViewModel(
                 _uiState.update {
                     it.copy(
                         isSubmitting = false,
-                        formErrorMessage = e.localizedMessage ?: "حدث خطأ غير متوقع أثناء حفظ الزيارة."
+                        formErrorMessage = sanitizeUserFacingError(e, null)
                     )
                 }
             } finally {
@@ -628,19 +643,42 @@ class SupervisorVisitsViewModel(
     fun refreshData() {
         if (accessDenied) return
         viewModelScope.launch {
-            _uiState.update { it.copy(isRefreshing = true) }
+            _uiState.update { it.copy(isRefreshing = true, errorMessage = null, isRefreshError = false) }
             try {
                 val targetAdminScope = if (isGeneralSupervisor) null else currentUser.administrationId
-                refreshMonthlyPlansUseCase?.invoke(
+                val plansRes = refreshMonthlyPlansUseCase?.invoke(
                     administrationId = currentUser.administrationId,
                     supervisorId = currentUser.employeeId
                 )
-                refreshPlanAssignmentsUseCase?.invoke(
+                val asgRes = refreshPlanAssignmentsUseCase?.invoke(
                     administrationId = targetAdminScope,
                     supervisorId = currentUser.employeeId
                 )
-                refreshSchoolsUseCase?.invoke(targetAdminScope)
-                refreshVisitsUseCase?.invoke(targetAdminScope)
+                val schoolsRes = refreshSchoolsUseCase?.invoke(targetAdminScope)
+                val visitsRes = refreshVisitsUseCase?.invoke(targetAdminScope)
+
+                val failures = listOfNotNull(
+                    plansRes?.exceptionOrNull()?.let { "الخطط الشهرية" to it },
+                    asgRes?.exceptionOrNull()?.let { "التكليفات" to it },
+                    schoolsRes?.exceptionOrNull()?.let { "المعاهد" to it },
+                    visitsRes?.exceptionOrNull()?.let { "الزيارات" to it }
+                )
+
+                if (failures.isNotEmpty()) {
+                    val failedLabels = failures.joinToString("، ") { it.first }
+                    val primaryThrowable = visitsRes?.exceptionOrNull() ?: failures.first().second
+                    val errorMsg = sanitizeUserFacingError(primaryThrowable, failedLabels)
+                    _uiState.update { it.copy(errorMessage = errorMsg, isRefreshError = true) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = sanitizeUserFacingError(e, "الزيارات"),
+                        isRefreshError = true
+                    )
+                }
             } finally {
                 _uiState.update { it.copy(isRefreshing = false) }
             }
@@ -679,7 +717,7 @@ class SupervisorVisitsViewModel(
                     _uiState.update {
                         it.copy(
                             isSyncing = false,
-                            errorMessage = error.localizedMessage ?: "تعذر فحص حالة المزامنة."
+                            errorMessage = sanitizeUserFacingError(error, null)
                         )
                     }
                 }
@@ -687,7 +725,78 @@ class SupervisorVisitsViewModel(
         }
     }
 
+    private fun sanitizeUserFacingError(throwable: Throwable?, failedLabels: String?): String {
+        val causes = throwable?.let { generateSequence(it) { err -> err.cause }.toList() }.orEmpty()
+
+        val firestoreException = causes.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+        val networkException = causes.filterIsInstance<FirebaseNetworkException>().firstOrNull()
+        val planNetworkException = causes.filterIsInstance<PlanRemoteNetworkException>().firstOrNull()
+        val planPermissionException = causes.filterIsInstance<PlanRemotePermissionException>().firstOrNull()
+        val securityException = causes.filterIsInstance<SecurityException>().firstOrNull()
+
+        return when {
+            firestoreException?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED -> {
+                "ليس لديك صلاحية للوصول إلى البيانات المطلوبة من الخادم؛ يرجى التحقق من الصلاحيات والمحاولة مجددًا."
+            }
+            firestoreException?.code == FirebaseFirestoreException.Code.UNAUTHENTICATED -> {
+                "انتهت صلاحية جلسة تسجيل الدخول؛ يرجى إعادة تسجيل الدخول والمحاولة مجددًا."
+            }
+            planPermissionException != null -> {
+                extractSafeArabicMessage(planPermissionException.message)
+                    ?: "ليس لديك صلاحية للوصول إلى البيانات المطلوبة من الخادم؛ يرجى التحقق من الصلاحيات والمحاولة مجددًا."
+            }
+            securityException != null -> {
+                extractSafeArabicMessage(securityException.message)
+                    ?: "ليس لديك صلاحية للوصول إلى البيانات المطلوبة من الخادم؛ يرجى التحقق من الصلاحيات والمحاولة مجددًا."
+            }
+            networkException != null ||
+                planNetworkException != null ||
+                firestoreException?.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                firestoreException?.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> {
+                "تعذر الاتصال بالخادم حاليًا؛ يرجى التحقق من الشبكة والمحاولة مجددًا."
+            }
+            firestoreException != null -> {
+                if (!failedLabels.isNullOrBlank()) {
+                    "تعذر تحديث بيانات ($failedLabels) من الخادم حاليًا؛ يرجى المحاولة مجددًا."
+                } else {
+                    "تعذر إتمام العملية عبر الخادم حاليًا؛ يرجى المحاولة مجددًا."
+                }
+            }
+            else -> {
+                val safeCauseMsg = causes.firstNotNullOfOrNull { extractSafeArabicMessage(it.message) }
+                safeCauseMsg ?: if (!failedLabels.isNullOrBlank()) {
+                    "تعذر تحديث بعض بيانات ($failedLabels) من الخادم؛ يتم عرض البيانات المخزنة محليًا."
+                } else {
+                    "تعذر تحديث البيانات من الخادم؛ يرجى المحاولة مجددًا."
+                }
+            }
+        }
+    }
+
+    private fun extractSafeArabicMessage(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val hasArabic = trimmed.any { it in '\u0600'..'\u06FF' }
+        if (!hasArabic) return null
+        val hasUnsafeToken = UNSAFE_RAW_ERROR_TOKENS.any { token ->
+            trimmed.contains(token, ignoreCase = true)
+        }
+        return if (hasUnsafeToken) null else trimmed
+    }
+
     private companion object {
         val VALID_APPROVER_ROLES = setOf("GENERAL_ADMIN", "ADMINISTRATION_MANAGER")
+        val UNSAFE_RAW_ERROR_TOKENS = listOf(
+            "PERMISSION_DENIED",
+            "UNAUTHENTICATED",
+            "UNAVAILABLE",
+            "DEADLINE_EXCEEDED",
+            "Firebase",
+            "Firestore",
+            "Exception",
+            "Missing or insufficient",
+            "system.internal",
+            "http://",
+            "https://"
+        )
     }
 }

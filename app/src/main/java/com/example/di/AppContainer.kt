@@ -229,7 +229,8 @@ class AppContainer internal constructor(
     private val planAssignmentRemoteDataSource: PlanAssignmentRemoteDataSource by lazy {
         customPlanAssignmentRemoteDataSource ?: PlanAssignmentRemoteDataSource(
             firestore = firestore,
-            authSessionProvider = authSessionProvider
+            authSessionProvider = authSessionProvider,
+            administrationRemoteDataSource = administrationRemoteDataSource
         )
     }
 

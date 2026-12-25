@@ -618,4 +618,220 @@ class VisitCreateRecoveryErrorHandlingTest {
         assertSame(getVisitEx, permEx.recoveryException)
         assertFalse(releasedLock.active ?: true)
     }
+
+    @Test
+    fun `createVisit ABORTED with missing visit getVisit PERMISSION_DENIED preserves ABORTED transient semantics and does not block remaining visits`() = runBlocking {
+        val supUser = makeSupervisor()
+        val session = AuthenticatedAuthSession(supUser.uid, supUser.internalEmail, 10L)
+        val t1 = now - 20_000L
+        val t2 = now - 10_000L
+        db.supervisionDao().insertVisit(makeVisitEntity("vis_abort_missing", assignmentId = "assign_a1", createdAt = t1))
+        db.supervisionDao().insertVisit(makeVisitEntity("vis_after_abort", assignmentId = "assign_a2", createdAt = t2))
+
+        val originalAbortedEx = FirebaseFirestoreException("Transaction aborted", FirebaseFirestoreException.Code.ABORTED)
+        val getVisitPermEx = FirebaseFirestoreException("Missing visit get denied", FirebaseFirestoreException.Code.PERMISSION_DENIED)
+        var failAbortOnce = true
+
+        val remote = VisitRemoteDataSource(
+            gateway = object : VisitFirestoreGateway {
+                override suspend fun queryVisits(administrationId: String?, supervisorEmployeeId: String?): List<RawVisitDocument> = emptyList()
+                override suspend fun getVisit(visitId: String): RawVisitDocument? = throw getVisitPermEx
+                override suspend fun getAssignmentStatus(assignmentId: String): String = PlanAssignmentStatus.UPCOMING
+                override suspend fun getAssignmentVisitLock(assignmentId: String): RawAssignmentVisitLockDocument? = null
+                override suspend fun createVisit(visitId: String, data: Map<String, Any>) {
+                    if (visitId == "vis_abort_missing" && failAbortOnce) {
+                        throw originalAbortedEx
+                    }
+                }
+            },
+            authSessionProvider = AuthSessionProvider { session },
+            userRemoteDataSource = object : UserDirectoryRemoteSource {
+                override suspend fun fetchCallerProfile(employeeId: String): Result<RemoteUserSnapshotData> =
+                    Result.success(toRemoteSnapshot(supUser))
+                override suspend fun fetchUsers(requesterRole: UserRole, requesterAdministrationId: String): Result<List<User>> =
+                    Result.success(emptyList())
+            }
+        )
+
+        // Direct remote check: ABORTED + missing-visit PERMISSION_DENIED preserves ABORTED and is NOT VisitCreateRecoveryPermissionException
+        val directResult = remote.createVisit("vis_abort_missing", makePayload("vis_abort_missing", assignmentId = "assign_a1", createdAtMillis = t1))
+        assertTrue(directResult.isFailure)
+        val err = directResult.exceptionOrNull()
+        assertFalse(err is VisitCreateRecoveryPermissionException)
+        val combined = err as? VisitCreateWithRecoveryFailureException
+        assertNotNull(combined)
+        assertEquals(FirebaseFirestoreException.Code.ABORTED, combined!!.code)
+        assertEquals(FirebaseFirestoreException.Code.ABORTED, combined.originalFirestoreCode)
+        assertEquals(FirebaseFirestoreException.Code.PERMISSION_DENIED, combined.recoveryFirestoreCode)
+        assertSame(originalAbortedEx, combined.originalCreateException)
+        assertSame(getVisitPermEx, combined.recoveryException)
+
+        // Sync engine check: visit 1 stays PENDING as transient failure, visit 2 uploads cleanly, authBlocked stays false
+        val engine = VisitSyncEngine(
+            supervisionDao = db.supervisionDao(),
+            authRepository = fakeAuthRepo(supUser),
+            authSessionProvider = AuthSessionProvider { session },
+            visitRemoteDataSource = remote,
+            trustedServerTimeProvider = object : TrustedServerTimeProvider {
+                override fun isSupported(): Boolean = true
+                override suspend fun getTrustedServerTimeMillis(): Long = now
+            }
+        )
+
+        val pass1 = engine.syncPendingVisits().getOrThrow()
+        assertFalse(pass1.authBlocked)
+        assertEquals(1, pass1.failedTransient)
+        assertEquals(0, pass1.failedPermanent)
+        assertEquals(1, pass1.uploadedCount)
+        assertEquals(VisitSyncStatus.PENDING, db.supervisionDao().getVisitById("vis_abort_missing")!!.syncStatus)
+        assertEquals(VisitSyncStatus.SYNCED, db.supervisionDao().getVisitById("vis_after_abort")!!.syncStatus)
+
+        // Next sync retry succeeds cleanly once contention clears
+        failAbortOnce = false
+        val pass2 = engine.syncPendingVisits().getOrThrow()
+        assertFalse(pass2.authBlocked)
+        assertEquals(0, pass2.failedTransient)
+        assertEquals(1, pass2.uploadedCount)
+        assertEquals(VisitSyncStatus.SYNCED, db.supervisionDao().getVisitById("vis_abort_missing")!!.syncStatus)
+    }
+
+    @Test
+    fun `createVisit ALREADY_EXISTS covers existing matching visit and missing visit recovery without blocking remaining visits`() = runBlocking {
+        val supUser = makeSupervisor()
+        val session = AuthenticatedAuthSession(supUser.uid, supUser.internalEmail, 10L)
+        val t1 = now - 30_000L
+        val t2 = now - 20_000L
+        val t3 = now - 10_000L
+        db.supervisionDao().insertVisit(makeVisitEntity("vis_exists_match", assignmentId = "assign_a1", createdAt = t1))
+        db.supervisionDao().insertVisit(makeVisitEntity("vis_exists_missing", assignmentId = "assign_a2", createdAt = t2))
+        db.supervisionDao().insertVisit(makeVisitEntity("vis_healthy_next", assignmentId = "assign_a3", createdAt = t3))
+
+        val alreadyExistsEx = FirebaseFirestoreException("Already exists", FirebaseFirestoreException.Code.ALREADY_EXISTS)
+        val getMissingPermEx = FirebaseFirestoreException("Missing visit get denied", FirebaseFirestoreException.Code.PERMISSION_DENIED)
+
+        val remote = VisitRemoteDataSource(
+            gateway = object : VisitFirestoreGateway {
+                override suspend fun queryVisits(administrationId: String?, supervisorEmployeeId: String?): List<RawVisitDocument> = emptyList()
+                override suspend fun getVisit(visitId: String): RawVisitDocument? = when (visitId) {
+                    "vis_exists_match" -> makeRawVisit("vis_exists_match", assignmentId = "assign_a1", createdAtMillis = t1)
+                        .copy(supervisorName = "موجه الاختبار", notes = "زيارة ميدانية")
+                    else -> throw getMissingPermEx
+                }
+                override suspend fun getAssignmentStatus(assignmentId: String): String = PlanAssignmentStatus.UPCOMING
+                override suspend fun getAssignmentRelations(assignmentId: String): RawAssignmentRelations =
+                    RawAssignmentRelations(true, assignmentId, "admin_a", "supa001", "school_a1", "plan_a1", PlanAssignmentStatus.UPCOMING, null)
+                override suspend fun getAssignmentVisitLock(assignmentId: String): RawAssignmentVisitLockDocument? =
+                    if (assignmentId == "assign_a1") {
+                        RawAssignmentVisitLockDocument("assign_a1", "vis_exists_match", "admin_a", "supa001", "school_a1", true)
+                    } else {
+                        null
+                    }
+                override suspend fun createVisit(visitId: String, data: Map<String, Any>) {
+                    when (visitId) {
+                        "vis_exists_match", "vis_exists_missing" -> throw alreadyExistsEx
+                    }
+                }
+            },
+            authSessionProvider = AuthSessionProvider { session },
+            userRemoteDataSource = object : UserDirectoryRemoteSource {
+                override suspend fun fetchCallerProfile(employeeId: String): Result<RemoteUserSnapshotData> =
+                    Result.success(toRemoteSnapshot(supUser))
+                override suspend fun fetchUsers(requesterRole: UserRole, requesterAdministrationId: String): Result<List<User>> =
+                    Result.success(emptyList())
+            }
+        )
+
+        // Direct check 1: ALREADY_EXISTS when visit exists & matches -> ALREADY_EXISTS_MATCHING
+        val matchRes = remote.createVisit("vis_exists_match", makePayload("vis_exists_match", assignmentId = "assign_a1", createdAtMillis = t1))
+        assertEquals(VisitCreateRemoteStatus.ALREADY_EXISTS_MATCHING, matchRes.getOrThrow())
+
+        // Direct check 2: ALREADY_EXISTS when visit does not exist (getVisit PERMISSION_DENIED) -> preserves ALREADY_EXISTS, not VisitCreateRecoveryPermissionException
+        val missingRes = remote.createVisit("vis_exists_missing", makePayload("vis_exists_missing", assignmentId = "assign_a2", createdAtMillis = t2))
+        assertTrue(missingRes.isFailure)
+        val missingErr = missingRes.exceptionOrNull()
+        assertFalse(missingErr is VisitCreateRecoveryPermissionException)
+        val combined = missingErr as? VisitCreateWithRecoveryFailureException
+        assertNotNull(combined)
+        assertEquals(FirebaseFirestoreException.Code.ALREADY_EXISTS, combined!!.code)
+        assertSame(alreadyExistsEx, combined.originalCreateException)
+        assertSame(getMissingPermEx, combined.recoveryException)
+
+        // Sync engine check: existing match syncs, missing visit does not block healthy next visit, missing visit is not marked SYNCED or deleted
+        val engine = VisitSyncEngine(
+            supervisionDao = db.supervisionDao(),
+            authRepository = fakeAuthRepo(supUser),
+            authSessionProvider = AuthSessionProvider { session },
+            visitRemoteDataSource = remote,
+            trustedServerTimeProvider = object : TrustedServerTimeProvider {
+                override fun isSupported(): Boolean = true
+                override suspend fun getTrustedServerTimeMillis(): Long = now
+            }
+        )
+        val summary = engine.syncPendingVisits().getOrThrow()
+        assertFalse(summary.authBlocked)
+        assertEquals(2, summary.uploadedCount)
+        assertEquals(1, summary.failedPermanent)
+        assertEquals(VisitSyncStatus.SYNCED, db.supervisionDao().getVisitById("vis_exists_match")!!.syncStatus)
+        assertEquals(VisitSyncStatus.PERMANENT_FAILURE, db.supervisionDao().getVisitById("vis_exists_missing")!!.syncStatus)
+        assertEquals(VisitSyncStatus.SYNCED, db.supervisionDao().getVisitById("vis_healthy_next")!!.syncStatus)
+    }
+
+    @Test
+    fun `ABORTED with missing visit getVisit PERMISSION_DENIED still detects competing assignment lock and allows remaining visits to sync`() = runBlocking {
+        val supUser = makeSupervisor()
+        val session = AuthenticatedAuthSession(supUser.uid, supUser.internalEmail, 10L)
+        val t1 = now - 20_000L
+        val t2 = now - 10_000L
+        db.supervisionDao().insertVisit(makeVisitEntity("vis_dup_aborted", assignmentId = "assign_a1", createdAt = t1))
+        db.supervisionDao().insertVisit(makeVisitEntity("vis_other_ok", assignmentId = "assign_a2", createdAt = t2))
+
+        val ownerVisit = makeRawVisit("vis_remote_owner", assignmentId = "assign_a1", createdAtMillis = t1 - 5_000L)
+        val remote = VisitRemoteDataSource(
+            gateway = object : VisitFirestoreGateway {
+                override suspend fun queryVisits(administrationId: String?, supervisorEmployeeId: String?): List<RawVisitDocument> = emptyList()
+                override suspend fun getVisit(visitId: String): RawVisitDocument? = when (visitId) {
+                    "vis_remote_owner" -> ownerVisit
+                    else -> throw FirebaseFirestoreException("Missing visit denied", FirebaseFirestoreException.Code.PERMISSION_DENIED)
+                }
+                override suspend fun getAssignmentStatus(assignmentId: String): String = PlanAssignmentStatus.UPCOMING
+                override suspend fun getAssignmentVisitLock(assignmentId: String): RawAssignmentVisitLockDocument? =
+                    if (assignmentId == "assign_a1") {
+                        RawAssignmentVisitLockDocument("assign_a1", "vis_remote_owner", "admin_a", "supa001", "school_a1", true)
+                    } else {
+                        null
+                    }
+                override suspend fun createVisit(visitId: String, data: Map<String, Any>) {
+                    if (visitId == "vis_dup_aborted") {
+                        throw FirebaseFirestoreException("Contention", FirebaseFirestoreException.Code.ABORTED)
+                    }
+                }
+            },
+            authSessionProvider = AuthSessionProvider { session },
+            userRemoteDataSource = object : UserDirectoryRemoteSource {
+                override suspend fun fetchCallerProfile(employeeId: String): Result<RemoteUserSnapshotData> =
+                    Result.success(toRemoteSnapshot(supUser))
+                override suspend fun fetchUsers(requesterRole: UserRole, requesterAdministrationId: String): Result<List<User>> =
+                    Result.success(emptyList())
+            }
+        )
+
+        val engine = VisitSyncEngine(
+            supervisionDao = db.supervisionDao(),
+            authRepository = fakeAuthRepo(supUser),
+            authSessionProvider = AuthSessionProvider { session },
+            visitRemoteDataSource = remote,
+            trustedServerTimeProvider = object : TrustedServerTimeProvider {
+                override fun isSupported(): Boolean = true
+                override suspend fun getTrustedServerTimeMillis(): Long = now
+            }
+        )
+
+        val summary = engine.syncPendingVisits().getOrThrow()
+        assertFalse(summary.authBlocked)
+        assertEquals(1, summary.failedPermanent)
+        assertEquals(1, summary.uploadedCount)
+        assertEquals(VisitSyncStatus.DUPLICATE_CONFLICT, db.supervisionDao().getVisitById("vis_dup_aborted")!!.syncStatus)
+        assertEquals(VisitSyncStatus.SYNCED, db.supervisionDao().getVisitById("vis_remote_owner")!!.syncStatus)
+        assertEquals(VisitSyncStatus.SYNCED, db.supervisionDao().getVisitById("vis_other_ok")!!.syncStatus)
+    }
 }

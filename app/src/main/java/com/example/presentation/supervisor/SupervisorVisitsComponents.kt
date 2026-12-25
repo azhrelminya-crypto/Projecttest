@@ -16,11 +16,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.model.PlanAssignment
 import com.example.domain.model.School
 import com.example.domain.model.Visit
+import com.example.domain.model.VisitApproval
+import com.example.domain.model.VisitApprovalDecision
 import com.example.domain.model.VisitSyncStatus
 import com.example.security.PlanDateUtils
 import java.util.Locale
@@ -143,21 +146,82 @@ fun SupervisorVisitsTabContent(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        uiState.errorMessage?.let { msg ->
-            StatusMessageCard(
-                message = msg,
-                isError = true,
-                onDismiss = onClearMessages,
-                tag = "visit_error_banner"
-            )
-            Spacer(modifier = Modifier.height(8.dp))
+        if (!(uiState.visits.isEmpty() && uiState.isRefreshError)) {
+            uiState.errorMessage?.let { msg ->
+                StatusMessageCard(
+                    message = msg,
+                    isError = true,
+                    onDismiss = onClearMessages,
+                    onRetry = if (uiState.isRefreshError && !uiState.isAccessDenied) onRefresh else null,
+                    isRetrying = uiState.isRefreshing,
+                    tag = "visit_error_banner"
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+            }
         }
 
-        if (uiState.visits.isEmpty()) {
+        if (uiState.visits.isEmpty() && uiState.isRefreshError) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .weight(1f)
+                    .testTag("visits_refresh_error_state"),
+                contentAlignment = Alignment.Center
+            ) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudOff,
+                            contentDescription = "تعذر تحميل الزيارات",
+                            modifier = Modifier.size(48.dp),
+                            tint = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Text(
+                            text = "تعذر تحميل الزيارات من الخادم",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = uiState.errorMessage
+                                ?: "حدث خطأ أثناء جلب الزيارات من الخادم. يرجى إعادة المحاولة.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            textAlign = TextAlign.Center
+                        )
+                        Button(
+                            onClick = onRefresh,
+                            enabled = !uiState.isRefreshing && !uiState.isAccessDenied,
+                            modifier = Modifier.testTag("retry_refresh_visits_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("إعادة المحاولة")
+                        }
+                    }
+                }
+            }
+        } else if (uiState.visits.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .testTag("visits_empty_state"),
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -177,7 +241,8 @@ fun SupervisorVisitsTabContent(
                     Text(
                         text = "اضغط على زر تسجيل زيارة لالتقاط إحداثيات GPS وحفظ الزيارة محليًا.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
                     )
                 }
             }
@@ -190,8 +255,10 @@ fun SupervisorVisitsTabContent(
                 contentPadding = PaddingValues(bottom = 80.dp)
             ) {
                 items(uiState.visits, key = { it.visitId }) { visit ->
+                    val approval = uiState.visitApprovalsByVisitId[visit.visitId]
                     SupervisorVisitCard(
                         visit = visit,
+                        approval = approval,
                         onClick = { onVisitClick(visit) }
                     )
                 }
@@ -200,8 +267,10 @@ fun SupervisorVisitsTabContent(
     }
 
     uiState.selectedVisitForDetail?.let { visit ->
+        val approval = uiState.visitApprovalsByVisitId[visit.visitId]
         SupervisorVisitDetailDialog(
             visit = visit,
+            approval = approval,
             onDismiss = onDismissVisitDetail
         )
     }
@@ -212,6 +281,8 @@ private fun StatusMessageCard(
     message: String,
     isError: Boolean,
     onDismiss: () -> Unit,
+    onRetry: (() -> Unit)? = null,
+    isRetrying: Boolean = false,
     tag: String
 ) {
     Card(
@@ -242,6 +313,22 @@ private fun StatusMessageCard(
                 },
                 modifier = Modifier.weight(1f)
             )
+            if (onRetry != null) {
+                TextButton(
+                    onClick = onRetry,
+                    enabled = !isRetrying,
+                    modifier = Modifier.testTag("retry_refresh_visits_button")
+                ) {
+                    Text(
+                        text = "إعادة المحاولة",
+                        color = if (isError) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        }
+                    )
+                }
+            }
             IconButton(onClick = onDismiss) {
                 Icon(Icons.Default.Close, contentDescription = "إغلاق")
             }
@@ -252,6 +339,7 @@ private fun StatusMessageCard(
 @Composable
 private fun SupervisorVisitCard(
     visit: Visit,
+    approval: VisitApproval?,
     onClick: () -> Unit
 ) {
     Card(
@@ -279,7 +367,13 @@ private fun SupervisorVisitCard(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
                 )
-                VisitSyncBadge(syncStatus = visit.syncStatus)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ApprovalBadge(approval = approval)
+                    VisitSyncBadge(syncStatus = visit.syncStatus)
+                }
             }
             Text(
                 text = "التاريخ: ${PlanDateUtils.formatDateArabicDisplay(visit.visitDate)} | الإدارة: ${visit.administrationId} | التكليف: ${visit.assignmentId ?: "-"}",
@@ -305,6 +399,38 @@ private fun SupervisorVisitCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ApprovalBadge(approval: VisitApproval?) {
+    val (label, containerColor, contentColor) = when (approval?.decision) {
+        VisitApprovalDecision.APPROVED -> Triple(
+            "معتمدة",
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.onPrimaryContainer
+        )
+        VisitApprovalDecision.REJECTED -> Triple(
+            "مرفوضة",
+            MaterialTheme.colorScheme.errorContainer,
+            MaterialTheme.colorScheme.onErrorContainer
+        )
+        else -> Triple(
+            "بانتظار المراجعة",
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer
+        )
+    }
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = containerColor
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
     }
 }
 
@@ -358,8 +484,14 @@ private fun VisitSyncBadge(syncStatus: String) {
 @Composable
 private fun SupervisorVisitDetailDialog(
     visit: Visit,
+    approval: VisitApproval?,
     onDismiss: () -> Unit
 ) {
+    val approvalStatusText = when (approval?.decision) {
+        VisitApprovalDecision.APPROVED -> "معتمدة (أُغلق التكليف نهائيًا)"
+        VisitApprovalDecision.REJECTED -> "مرفوضة (أُعيد فتح التكليف لزيارة بديلة)"
+        else -> "بانتظار المراجعة الإدارية"
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("تفاصيل الزيارة الميدانية") },
@@ -376,6 +508,7 @@ private fun SupervisorVisitDetailDialog(
                 Text("التكليف: ${visit.assignmentId ?: "-"}")
                 Text("الخطة: ${visit.planId}")
                 Text("التاريخ: ${PlanDateUtils.formatDateArabicDisplay(visit.visitDate)}")
+                Text("حالة الاعتماد: $approvalStatusText", fontWeight = FontWeight.SemiBold)
                 Text(
                     String.format(
                         Locale.US,

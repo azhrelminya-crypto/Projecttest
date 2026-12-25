@@ -354,16 +354,23 @@ class VisitSyncEngine internal constructor(
         }
     }
 
+    private fun isRecoveryAuthOnlyError(error: Throwable?): Boolean {
+        if (error is SecurityException) return true
+        return (error as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.UNAUTHENTICATED
+    }
+
     private fun isTransientFailure(error: Throwable?): Boolean {
         if (error is VisitCreateRecoveryPermissionException) return false
         if (error is VisitCreateWithRecoveryFailureException) {
             if (isSecurityOrAuthError(error.originalCreateException) ||
-                isSecurityOrAuthError(error.recoveryException)
+                isRecoveryAuthOnlyError(error.recoveryException) ||
+                error.additionalRecoveryErrors.any { isRecoveryAuthOnlyError(it.exception) }
             ) {
                 return false
             }
             return isTransientFailure(error.originalCreateException) ||
-                isTransientFailure(error.recoveryException)
+                isTransientFailure(error.recoveryException) ||
+                error.additionalRecoveryErrors.any { isTransientFailure(it.exception) }
         }
         if (error is IOException) return true
         if (error is FirebaseFirestoreException) {
@@ -379,7 +386,8 @@ class VisitSyncEngine internal constructor(
         if (error is VisitCreateRecoveryPermissionException) return true
         if (error is VisitCreateWithRecoveryFailureException) {
             return isSecurityOrAuthError(error.originalCreateException) ||
-                isSecurityOrAuthError(error.recoveryException)
+                isRecoveryAuthOnlyError(error.recoveryException) ||
+                error.additionalRecoveryErrors.any { isRecoveryAuthOnlyError(it.exception) }
         }
         if (error is SecurityException) return true
         if (error is FirebaseFirestoreException) {

@@ -1,12 +1,23 @@
 package com.example
 
 import android.content.Context
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AppDatabase
 import com.example.data.local.MonthlyPlanEntity
 import com.example.data.local.PlanAssignmentEntity
 import com.example.data.local.SchoolEntity
+import com.example.data.local.VisitApprovalEntity
+import com.example.data.local.VisitEntity
 import com.example.data.location.DeviceLocationProvider
 import com.example.data.location.LocationAcquisitionResult
 import com.example.data.remote.DeferredUnverifiedServerTimeProvider
@@ -26,6 +37,7 @@ import com.example.domain.model.ServerVerifiedUser
 import com.example.domain.model.SignOutResult
 import com.example.domain.model.User
 import com.example.domain.model.UserRole
+import com.example.domain.model.VisitStatus
 import com.example.domain.model.VisitSyncStatus
 import com.example.domain.repository.AuthRepository
 import com.example.domain.repository.AuthSessionProvider
@@ -38,7 +50,9 @@ import com.example.domain.usecase.ObservePlanAssignmentsUseCase
 import com.example.domain.usecase.RefreshVisitsUseCase
 import com.example.domain.usecase.SaveVisitUseCase
 import com.example.domain.usecase.SyncPendingVisitsUseCase
+import com.example.presentation.supervisor.SupervisorVisitsTabContent
 import com.example.presentation.supervisor.SupervisorVisitsViewModel
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -66,6 +80,9 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class SupervisorVisitsViewModelAndGpsTest {
+
+    @get:org.junit.Rule
+    val composeRule = createComposeRule()
 
     private val testDispatcher = StandardTestDispatcher()
     private lateinit var context: Context
@@ -617,5 +634,198 @@ class SupervisorVisitsViewModelAndGpsTest {
         advanceUntilIdle()
         assertFalse(vm.uiState.value.isRecordDialogVisible)
         assertEquals(2, db.supervisionDao().getAllVisits().first().size)
+    }
+
+    @Test
+    fun `refreshData preserves Room cached visits and renders sanitized Arabic error banner on PERMISSION_DENIED`() = runTest {
+        db.supervisionDao().insertVisit(
+            VisitEntity(
+                visitId = "vis_cached_1",
+                uid = supervisor.uid,
+                employeeId = supervisor.employeeId,
+                supervisorName = supervisor.fullName,
+                administrationId = "admin_a",
+                schoolId = "school_a1",
+                schoolName = "مدرسة النهضة",
+                planId = "plan_open",
+                assignmentId = "asg_open",
+                visitDate = now,
+                latitude = 30.05,
+                longitude = 31.23,
+                gpsAccuracyMeters = 5.0f,
+                googleMapsUrl = "https://maps.google.com/?q=30.05,31.23",
+                notes = "زيارة مخزنة محليًا",
+                status = VisitStatus.SUBMITTED,
+                isExempted = false,
+                createdAt = now,
+                syncStatus = VisitSyncStatus.SYNCED
+            )
+        )
+        db.supervisionDao().upsertVisitApprovals(
+            listOf(
+                VisitApprovalEntity(
+                    visitId = "vis_cached_1",
+                    assignmentId = "asg_open",
+                    planId = "plan_open",
+                    schoolId = "school_a1",
+                    supervisorId = supervisor.employeeId,
+                    administrationId = "admin_a",
+                    decision = "APPROVED",
+                    notes = "معتمدة",
+                    approvedBy = "mgradm1",
+                    approvedByUid = "uid_mgr",
+                    approvedByRole = "ADMINISTRATION_MANAGER",
+                    createdAt = now + 2_000L
+                )
+            )
+        )
+
+        val fakeLocationProvider = object : DeviceLocationProvider {
+            override fun hasLocationPermission(): Boolean = true
+            override fun isLocationEnabled(): Boolean = true
+            override suspend fun acquireCurrentLocation(): LocationAcquisitionResult =
+                LocationAcquisitionResult.Success(30.05, 31.23, 5.0f)
+        }
+
+        val vm = createViewModelWithRemoteApprovals(
+            locationProvider = fakeLocationProvider,
+            remoteVisitsProvider = {
+                throw FirebaseFirestoreException(
+                    "PERMISSION_DENIED: Missing or insufficient permissions at /visits/secret_doc",
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED
+                )
+            },
+            remoteApprovalsProvider = { emptyList() }
+        )
+
+        composeRule.setContent {
+            MaterialTheme {
+                val state by vm.uiState.collectAsStateWithLifecycle()
+                SupervisorVisitsTabContent(
+                    uiState = state,
+                    onRefresh = vm::refreshData,
+                    onSyncNow = vm::syncNow,
+                    onVisitClick = vm::selectVisitForDetail,
+                    onDismissVisitDetail = { vm.selectVisitForDetail(null) },
+                    onClearMessages = vm::clearMessages
+                )
+            }
+        }
+
+        repeat(10) {
+            advanceUntilIdle()
+            if (vm.uiState.value.visits.isNotEmpty() && vm.uiState.value.isRefreshError) return@repeat
+            Thread.sleep(20)
+        }
+        composeRule.waitForIdle()
+
+        val state = vm.uiState.value
+        assertEquals(listOf("vis_cached_1"), state.visits.map { it.visitId })
+        assertTrue(state.isRefreshError)
+        val errMsg = state.errorMessage!!
+        assertTrue(errMsg.any { it in '\u0600'..'\u06FF' })
+        assertFalse(errMsg.contains("PERMISSION_DENIED", ignoreCase = true))
+        assertFalse(errMsg.contains("Missing or insufficient", ignoreCase = true))
+        assertFalse(errMsg.contains("Firestore", ignoreCase = true))
+        assertFalse(errMsg.contains("Firebase", ignoreCase = true))
+        assertFalse(errMsg.contains("secret_doc", ignoreCase = true))
+
+        // Cached visit + approval + sync badges remain visible alongside non-blocking error banner with retry
+        composeRule.onNodeWithTag("supervisor_visit_card_vis_cached_1").assertIsDisplayed()
+        composeRule.onNodeWithText("معتمدة").assertIsDisplayed()
+        composeRule.onNodeWithText("مرفوعة").assertIsDisplayed()
+        composeRule.onNodeWithTag("visit_error_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("retry_refresh_visits_button").assertIsDisplayed()
+        assertEquals(1, db.supervisionDao().getAllVisits().first().size)
+    }
+
+    @Test
+    fun `empty cache with failed refresh shows Arabic error and retry state instead of false empty state, and recovers on retry`() = runTest {
+        val fakeLocationProvider = object : DeviceLocationProvider {
+            override fun hasLocationPermission(): Boolean = true
+            override fun isLocationEnabled(): Boolean = true
+            override suspend fun acquireCurrentLocation(): LocationAcquisitionResult =
+                LocationAcquisitionResult.Success(30.05, 31.23, 5.0f)
+        }
+
+        var shouldFailRemote = true
+        val vm = createViewModelWithRemoteApprovals(
+            locationProvider = fakeLocationProvider,
+            remoteVisitsProvider = {
+                if (shouldFailRemote) {
+                    throw FirebaseFirestoreException(
+                        "PERMISSION_DENIED: Missing or insufficient permissions.",
+                        FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    )
+                } else {
+                    listOf(
+                        com.example.data.remote.RawVisitDocument(
+                            documentId = "vis_remote_recovered",
+                            visitId = "vis_remote_recovered",
+                            uid = supervisor.uid,
+                            employeeId = supervisor.employeeId,
+                            supervisorName = supervisor.fullName,
+                            administrationId = "admin_a",
+                            schoolId = "school_a1",
+                            schoolName = "مدرسة النهضة",
+                            planId = "plan_open",
+                            assignmentId = "asg_open",
+                            visitDate = now,
+                            latitude = 30.05,
+                            longitude = 31.23,
+                            gpsAccuracyMeters = 5.0f,
+                            googleMapsUrl = "https://maps.google.com/?q=30.05,31.23",
+                            notes = "زيارة مسترجعة بعد إعادة المحاولة",
+                            status = VisitStatus.SUBMITTED,
+                            isExempted = false,
+                            createdAtMillis = now
+                        )
+                    )
+                }
+            },
+            remoteApprovalsProvider = { emptyList() }
+        )
+
+        composeRule.setContent {
+            MaterialTheme {
+                val state by vm.uiState.collectAsStateWithLifecycle()
+                SupervisorVisitsTabContent(
+                    uiState = state,
+                    onRefresh = vm::refreshData,
+                    onSyncNow = vm::syncNow,
+                    onVisitClick = vm::selectVisitForDetail,
+                    onDismissVisitDetail = { vm.selectVisitForDetail(null) },
+                    onClearMessages = vm::clearMessages
+                )
+            }
+        }
+
+        repeat(10) {
+            advanceUntilIdle()
+            if (vm.uiState.value.isRefreshError && !vm.uiState.value.isRefreshing) return@repeat
+            Thread.sleep(20)
+        }
+        composeRule.waitForIdle()
+
+        assertTrue(vm.uiState.value.visits.isEmpty())
+        assertTrue(vm.uiState.value.isRefreshError)
+        composeRule.onNodeWithTag("visits_refresh_error_state").assertIsDisplayed()
+        composeRule.onNodeWithTag("retry_refresh_visits_button").assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText("لا توجد زيارات مسجلة محليًا بعد.").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("PERMISSION_DENIED", substring = true).fetchSemanticsNodes().isEmpty())
+
+        // Retry after resolving error recovers and displays fetched visit
+        shouldFailRemote = false
+        composeRule.onNodeWithTag("retry_refresh_visits_button").performClick()
+        repeat(10) {
+            advanceUntilIdle()
+            if (vm.uiState.value.visits.isNotEmpty() && !vm.uiState.value.isRefreshing) return@repeat
+            Thread.sleep(20)
+        }
+        composeRule.waitForIdle()
+
+        assertFalse(vm.uiState.value.isRefreshError)
+        assertEquals(listOf("vis_remote_recovered"), vm.uiState.value.visits.map { it.visitId })
+        composeRule.onNodeWithTag("supervisor_visit_card_vis_remote_recovered").assertIsDisplayed()
     }
 }

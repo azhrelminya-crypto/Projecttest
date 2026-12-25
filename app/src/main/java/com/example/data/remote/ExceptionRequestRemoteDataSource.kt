@@ -87,7 +87,7 @@ class ExceptionRequestRemoteDataSource internal constructor(
                             "بيانات طلب الاستثناء لا تطابق التكليف أو المعهد أو الإدارة الأصلية للموجه العام."
                         )
                     }
-                    val plan = tx.getMonthlyPlan(planId!!)
+                    val plan = tx.getMonthlyPlan(planId)
                         ?.let(PlanFirestoreSupport::mapDocumentToMonthlyPlan)
                         ?: throw PlanRemoteValidationException("الخطة الشهرية المرتبطة بطلب الاستثناء غير موجودة.")
                     if (plan.administrationId != OrgConstants.MINYA_AZHARI_ZONE_ID ||

@@ -20,6 +20,7 @@ import com.example.data.repository.UserRepositoryImpl
 import com.example.domain.model.AuthFailureReason
 import com.example.domain.model.AuthOutcome
 import com.example.domain.model.AuthVerificationState
+import com.example.domain.model.OrgConstants
 import com.example.domain.model.PlanAssignmentStatus
 import com.example.domain.model.SignOutResult
 import com.example.domain.model.User
@@ -27,6 +28,10 @@ import com.example.domain.model.UserRole
 import com.example.domain.model.Visit
 import com.example.domain.model.VisitStatus
 import com.example.domain.model.VisitSyncStatus
+import com.example.data.remote.RawVisitApprovalDocument
+import com.example.data.remote.AdministrationRemoteDataSource
+import com.example.data.remote.AdministrationFirestoreGateway
+import com.example.data.remote.RawAdministrationDocument
 import com.example.domain.repository.AuthRepository
 import com.example.domain.repository.AuthSessionProvider
 import com.example.domain.repository.AuthenticatedAuthSession
@@ -38,6 +43,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -1009,5 +1015,114 @@ class VisitSyncEngineAndRemoteTest {
         assertTrue(repo.refreshVisits("admin_a").isSuccess)
         assertEquals("REJECTED", db.supervisionDao().getVisitApprovalByVisitId("vis_remote_owner")?.decision)
         assertEquals(null, db.supervisionDao().getActiveVisitForAssignment("assign_a1"))
+    }
+
+    @Test
+    fun `GENERAL_SUPERVISOR multi-admin fetch and partial persistence regression tests A through H`() = runBlocking {
+        val gsupUser = makeUser("uid_gsup", "gsup001", UserRole.GENERAL_SUPERVISOR, OrgConstants.MINYA_AZHARI_ZONE_ID)
+        currentSession = AuthenticatedAuthSession(gsupUser.uid, gsupUser.internalEmail, 1L)
+
+        val queryParamsList = mutableListOf<Pair<String?, String?>>()
+
+        val remoteVisits = listOf(
+            RawVisitDocument(
+                documentId = "vis_zv_a1", visitId = "vis_zv_a1", uid = "uid_gsup", employeeId = "gsup001",
+                supervisorName = "الموجه العام", administrationId = "admin_a", schoolId = "inst_a1",
+                schoolName = "معهد أ", planId = "plan_z", assignmentId = "asg_a", visitDate = now,
+                latitude = 28.0, longitude = 30.0, gpsAccuracyMeters = 5.0f, googleMapsUrl = "https://maps.google.com/?q=28,30",
+                notes = "", status = "SUBMITTED", isExempted = false, createdAtMillis = now
+            ),
+            RawVisitDocument(
+                documentId = "vis_zv_b1", visitId = "vis_zv_b1", uid = "uid_gsup", employeeId = "gsup001",
+                supervisorName = "الموجه العام", administrationId = "admin_b", schoolId = "school_b1",
+                schoolName = "معهد ب", planId = "plan_z", assignmentId = "asg_b", visitDate = now,
+                latitude = 28.1, longitude = 30.1, gpsAccuracyMeters = 5.0f, googleMapsUrl = "https://maps.google.com/?q=28,30",
+                notes = "", status = "SUBMITTED", isExempted = false, createdAtMillis = now
+            )
+        )
+
+        var failApprovals = false
+        val visitGateway = object : VisitFirestoreGateway {
+            override suspend fun queryVisits(administrationId: String?, supervisorEmployeeId: String?): List<RawVisitDocument> {
+                assertNotNull(administrationId) // 5.B: never issued without administrationId
+                queryParamsList.add(administrationId to supervisorEmployeeId)
+                return remoteVisits.filter { it.administrationId == administrationId && it.employeeId == supervisorEmployeeId }
+            }
+            override suspend fun queryVisitApprovals(administrationId: String?, supervisorEmployeeId: String?): List<RawVisitApprovalDocument> {
+                assertNotNull(administrationId) // 5.B
+                if (failApprovals) throw RuntimeException("Approval network failure")
+                return listOf(
+                    RawVisitApprovalDocument(
+                        documentId = "vis_zv_a1", visitId = "vis_zv_a1", assignmentId = "asg_a",
+                        planId = "plan_z", schoolId = "inst_a1", supervisorId = "gsup001",
+                        administrationId = "admin_a", decision = "APPROVED", notes = "معتمدة",
+                        approvedBy = "mgr001", approvedByUid = "uid_mgr", approvedByRole = "ADMINISTRATION_MANAGER",
+                        createdAtMillis = now
+                    )
+                )
+            }
+            override suspend fun getVisit(visitId: String): RawVisitDocument? = null
+            override suspend fun getAssignmentStatus(assignmentId: String): String? = null
+            override suspend fun createVisit(visitId: String, data: Map<String, Any>) {}
+        }
+
+        val adminRemote = AdministrationRemoteDataSource(
+            gateway = object : AdministrationFirestoreGateway {
+                override suspend fun listAdministrations(): List<RawAdministrationDocument> = listOf(
+                    RawAdministrationDocument("admin_a", "admin_a", "شمال المنيا", "م", "", true),
+                    RawAdministrationDocument("admin_b", "admin_b", "جنوب المنيا", "م", "", true),
+                    RawAdministrationDocument(OrgConstants.MINYA_AZHARI_ZONE_ID, OrgConstants.MINYA_AZHARI_ZONE_ID, "المنطقة", "م", "", true)
+                )
+                override suspend fun getAdministration(administrationId: String): RawAdministrationDocument? = null
+                override suspend fun createAdministration(administrationId: String, data: Map<String, Any>) {}
+                override suspend fun updateAdministration(administrationId: String, data: Map<String, Any>) {}
+            },
+            authSessionProvider = AuthSessionProvider { currentSession },
+            userRemoteDataSource = object : UserDirectoryRemoteSource {
+                override suspend fun fetchCallerProfile(employeeId: String): Result<RemoteUserSnapshotData> =
+                    Result.success(toRemoteSnapshot(gsupUser))
+                override suspend fun fetchUsers(requesterRole: UserRole, requesterAdministrationId: String): Result<List<User>> =
+                    Result.success(emptyList())
+            }
+        )
+
+        val visitRemote = VisitRemoteDataSource(
+            gateway = visitGateway,
+            authSessionProvider = AuthSessionProvider { currentSession },
+            userRemoteDataSource = object : UserDirectoryRemoteSource {
+                override suspend fun fetchCallerProfile(employeeId: String): Result<RemoteUserSnapshotData> =
+                    Result.success(toRemoteSnapshot(gsupUser))
+                override suspend fun fetchUsers(requesterRole: UserRole, requesterAdministrationId: String): Result<List<User>> =
+                    Result.success(emptyList())
+            },
+            administrationRemoteDataSource = adminRemote
+        )
+
+        val repo = SupervisionRepositoryImpl(
+            supervisionDao = db.supervisionDao(),
+            userRepository = UserRepositoryImpl(db.userDao()),
+            authSessionProvider = AuthSessionProvider { currentSession },
+            visitRemoteDataSource = visitRemote
+        )
+
+        // 5.A & 5.B & 5.E: GENERAL_SUPERVISOR fresh install / empty room downloads visits across admin_a and admin_b without unconstrained queries
+        val fetchRes = repo.refreshVisits(null)
+        assertTrue(fetchRes.isSuccess)
+        assertEquals(2, db.supervisionDao().getAllVisits().first().size)
+        assertTrue(queryParamsList.any { it.first == "admin_a" })
+        assertTrue(queryParamsList.any { it.first == "admin_b" })
+        assertFalse(queryParamsList.any { it.first == null })
+
+        // 5.F: If visit retrieval succeeds but approval retrieval fails -> visits are still persisted, failure returned
+        failApprovals = true
+        val partialFailRes = repo.refreshVisits(null)
+        assertTrue(partialFailRes.isFailure)
+        assertEquals(2, db.supervisionDao().getAllVisits().first().size) // visits preserved in Room
+
+        // 5.G: APPROVED approval record is displayed as معتمدة even though visits.status remains SUBMITTED
+        val visitA = db.supervisionDao().getVisitById("vis_zv_a1")!!
+        assertEquals("SUBMITTED", visitA.status) // visits.status remains SUBMITTED
+        val approvalA = db.supervisionDao().getVisitApprovalByVisitId("vis_zv_a1")!!
+        assertEquals("APPROVED", approvalA.decision)
     }
 }

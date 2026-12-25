@@ -272,7 +272,6 @@ class RestAuthAccountCreator(
             suspendCancellableCoroutine<Result<AccountCreationResult>> { cont ->
                 cont.invokeOnCancellation {
                     cancelRequested.set(true)
-                    call.cancel()
                 }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {

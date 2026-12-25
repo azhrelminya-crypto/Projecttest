@@ -18,14 +18,20 @@ import kotlinx.coroutines.CancellationException
 
 class PlanAssignmentRemoteDataSource internal constructor(
     private val gateway: PlanFirestoreGateway,
-    private val authSessionProvider: AuthSessionProvider
+    private val authSessionProvider: AuthSessionProvider,
+    private val administrationRemoteDataSource: AdministrationRemoteDataSource? = null
 ) {
     constructor(
         firestore: FirebaseFirestore,
-        authSessionProvider: AuthSessionProvider
+        authSessionProvider: AuthSessionProvider,
+        administrationRemoteDataSource: AdministrationRemoteDataSource? = null
     ) : this(
         gateway = FirebasePlanFirestoreGateway(firestore),
-        authSessionProvider = authSessionProvider
+        authSessionProvider = authSessionProvider,
+        administrationRemoteDataSource = administrationRemoteDataSource ?: AdministrationRemoteDataSource(
+            firestore = firestore,
+            authSessionProvider = authSessionProvider
+        )
     )
 
     suspend fun fetchAssignments(
@@ -39,51 +45,114 @@ class PlanAssignmentRemoteDataSource internal constructor(
 
         return try {
             val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
-            val (queryAdminId, querySupervisorId) = when (caller.role) {
-                UserRole.GENERAL_ADMIN -> cleanAdminId to cleanSupervisorId
-                UserRole.ADMINISTRATION_MANAGER -> {
-                    if (cleanAdminId != null && cleanAdminId != caller.administrationId) {
-                        throw PlanRemotePermissionException(
-                            "مدير الإدارة لا يملك صلاحية قراءة تكليفات إدارة تعليمية أخرى."
-                        )
-                    }
-                    caller.administrationId to cleanSupervisorId
+            val rawDocs: List<RawPlanAssignmentDocument> = if (caller.role == UserRole.GENERAL_SUPERVISOR) {
+                if (cleanAdminId == OrgConstants.MINYA_AZHARI_ZONE_ID) {
+                    throw PlanRemotePermissionException(
+                        "التكليفات ترتبط بالإدارة التعليمية الأصلية للمعهد وليس بمنطقة المنيا الأزهرية مباشرة."
+                    )
                 }
-                UserRole.SUPERVISOR -> {
-                    if (cleanAdminId != null && cleanAdminId != caller.administrationId) {
-                        throw PlanRemotePermissionException(
-                            "الموجه لا يملك صلاحية قراءة تكليفات إدارة تعليمية أخرى."
-                        )
-                    }
-                    if (cleanSupervisorId != null && cleanSupervisorId != caller.employeeId) {
-                        throw PlanRemotePermissionException(
-                            "الموجه لا يملك صلاحية قراءة تكليفات موجه آخر."
-                        )
-                    }
-                    caller.administrationId to caller.employeeId
+                if (cleanSupervisorId != null && cleanSupervisorId != caller.employeeId) {
+                    throw PlanRemotePermissionException(
+                        "الموجه العام لا يملك صلاحية قراءة تكليفات موجه آخر."
+                    )
                 }
-                UserRole.GENERAL_SUPERVISOR -> {
-                    if (cleanAdminId == OrgConstants.MINYA_AZHARI_ZONE_ID) {
-                        throw PlanRemotePermissionException(
-                            "التكليفات ترتبط بالإدارة التعليمية الأصلية للمعهد وليس بمنطقة المنيا الأزهرية مباشرة."
-                        )
+
+                val targetAdminIds: List<String> = if (cleanAdminId != null) {
+                    listOf(cleanAdminId)
+                } else {
+                    val adminRemote = administrationRemoteDataSource
+                        ?: throw PlanRemotePermissionException("مصدر الإدارات التعليمية غير متاح للموجه العام.")
+                    val adminsResult = adminRemote.fetchAdministrations()
+                    if (adminsResult.isFailure) {
+                        throw (adminsResult.exceptionOrNull()
+                            ?: PlanRemoteServerException("تعذر جلب الإدارات التعليمية النشطة لتحديث التكليفات."))
                     }
-                    if (cleanSupervisorId != null && cleanSupervisorId != caller.employeeId) {
-                        throw PlanRemotePermissionException(
-                            "الموجه العام لا يملك صلاحية قراءة تكليفات موجه آخر."
-                        )
-                    }
-                    cleanAdminId to caller.employeeId
+                    adminsResult.getOrNull().orEmpty()
+                        .filter {
+                            it.isActive &&
+                                it.administrationId != "ALL" &&
+                                it.administrationId != OrgConstants.MINYA_AZHARI_ZONE_ID
+                        }
+                        .map { it.administrationId }
+                        .distinct()
                 }
+
+                if (targetAdminIds.isEmpty()) {
+                    return Result.success(emptyList())
+                }
+
+                val targetPlanIds: List<String> = if (cleanPlanId != null) {
+                    listOf(cleanPlanId)
+                } else {
+                    gateway.listMonthlyPlanDocuments(
+                        administrationId = OrgConstants.MINYA_AZHARI_ZONE_ID,
+                        supervisorId = caller.employeeId
+                    ).mapNotNull { doc ->
+                        doc.planId?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: doc.documentId.trim().takeIf { it.isNotEmpty() }
+                    }.distinct()
+                }
+
+                if (targetPlanIds.isEmpty()) {
+                    return Result.success(emptyList())
+                }
+
+                val accumulated = linkedMapOf<String, RawPlanAssignmentDocument>()
+                for (adminId in targetAdminIds) {
+                    for (planId in targetPlanIds) {
+                        val docs = gateway.listPlanAssignmentDocuments(
+                            planId = planId,
+                            administrationId = adminId,
+                            supervisorId = caller.employeeId
+                        )
+                        for (doc in docs) {
+                            val stableId = doc.assignmentId?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: doc.documentId
+                            val existing = accumulated[stableId]
+                            if (existing == null || existing.documentId.trim() != stableId) {
+                                accumulated[stableId] = doc
+                            }
+                        }
+                    }
+                }
+                accumulated.values.toList()
+            } else {
+                val (queryAdminId, querySupervisorId) = when (caller.role) {
+                    UserRole.GENERAL_ADMIN -> cleanAdminId to cleanSupervisorId
+                    UserRole.ADMINISTRATION_MANAGER -> {
+                        if (cleanAdminId != null && cleanAdminId != caller.administrationId) {
+                            throw PlanRemotePermissionException(
+                                "مدير الإدارة لا يملك صلاحية قراءة تكليفات إدارة تعليمية أخرى."
+                            )
+                        }
+                        caller.administrationId to cleanSupervisorId
+                    }
+                    UserRole.SUPERVISOR -> {
+                        if (cleanAdminId != null && cleanAdminId != caller.administrationId) {
+                            throw PlanRemotePermissionException(
+                                "الموجه لا يملك صلاحية قراءة تكليفات إدارة تعليمية أخرى."
+                            )
+                        }
+                        if (cleanSupervisorId != null && cleanSupervisorId != caller.employeeId) {
+                            throw PlanRemotePermissionException(
+                                "الموجه لا يملك صلاحية قراءة تكليفات موجه آخر."
+                            )
+                        }
+                        caller.administrationId to caller.employeeId
+                    }
+                    UserRole.GENERAL_SUPERVISOR -> error("Handled above")
+                }
+
+                gateway.listPlanAssignmentDocuments(
+                    planId = cleanPlanId,
+                    administrationId = queryAdminId,
+                    supervisorId = querySupervisorId
+                )
             }
 
-            val rawDocs = gateway.listPlanAssignmentDocuments(
-                planId = cleanPlanId,
-                administrationId = queryAdminId,
-                supervisorId = querySupervisorId
-            )
             val mapped = rawDocs.mapNotNull(PlanFirestoreSupport::mapDocumentToPlanAssignment)
             val scoped = PlanFirestoreSupport.enforcePlanAssignmentScope(mapped, caller)
+                .distinctBy { it.assignmentId }
                 .sortedWith(compareBy<PlanAssignment> { it.targetDate }.thenBy { it.assignmentId })
             Result.success(scoped)
         } catch (e: CancellationException) {
@@ -298,8 +367,11 @@ class PlanAssignmentRemoteDataSource internal constructor(
         details: String = "تحديث بيانات التكليف",
         historyId: String? = null
     ): Result<PlanAssignment> {
+        var verifiedCaller: User? = null
+        var transactionStarted = false
         return try {
             val caller = PlanFirestoreSupport.verifyCallerFromServer(authSessionProvider, gateway)
+            verifiedCaller = caller
             when (caller.role) {
                 UserRole.GENERAL_ADMIN, UserRole.ADMINISTRATION_MANAGER -> {
                     assignment.administrationId
@@ -352,6 +424,111 @@ class PlanAssignmentRemoteDataSource internal constructor(
                 targetDateMillis = assignment.targetDate
             )
 
+            val isGeneralSupervisor = caller.role == UserRole.GENERAL_SUPERVISOR
+            val preflightOldLockId: String?
+            val preflightOldPlanSchoolLockId: String?
+            val preflightOldWasExempted: Boolean
+            val preflightOldAssignmentLock: RawAssignmentLockDocument?
+            val preflightOldPlanSchoolLock: RawPlanSchoolLockDocument?
+            if (isGeneralSupervisor) {
+                val preflightExistingRaw = gateway.listPlanAssignmentDocuments(
+                    planId = assignment.planId,
+                    administrationId = administrationId,
+                    supervisorId = caller.employeeId
+                ).firstOrNull { it.assignmentId == assignment.assignmentId }
+                if (preflightExistingRaw == null) {
+                    val fallbackExistingRaw = try {
+                        gateway.getPlanAssignmentDocument(assignment.assignmentId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (PlanFirestoreSupport.isPermissionDeniedFirestoreException(e) ||
+                            PlanFirestoreSupport.isNotFoundFirestoreException(e) ||
+                            e is PlanRemotePermissionException
+                        ) {
+                            null
+                        } else {
+                            throw e
+                        }
+                    }
+                    val fallbackSupervisorMatch = fallbackExistingRaw != null &&
+                        fallbackExistingRaw.supervisorId == caller.employeeId
+                    val fallbackAdminId = fallbackExistingRaw?.administrationId
+                    val fallbackPlanId = fallbackExistingRaw?.planId
+                    when {
+                        fallbackSupervisorMatch && !fallbackAdminId.isNullOrBlank() && fallbackAdminId != administrationId -> {
+                            throw PlanRemotePermissionException("لا يمكن نقل التكليف إلى إدارة تعليمية أخرى.")
+                        }
+                        fallbackSupervisorMatch && !fallbackPlanId.isNullOrBlank() && fallbackPlanId != assignment.planId -> {
+                            throw PlanRemoteValidationException(
+                                message = "لا يمكن تغيير الخطة المرتبطة بتكليف قائم.",
+                                validationErrors = listOf(PlanValidationError.INVALID_PLAN_ID)
+                            )
+                        }
+                        else -> {
+                            throw PlanRemoteConflictException("التكليف المطلوب تحديثه غير موجود أو غير متاح.")
+                        }
+                    }
+                }
+                val preflightExisting = PlanFirestoreSupport.mapDocumentToPlanAssignment(preflightExistingRaw)
+                    ?: throw PlanRemoteValidationException(
+                        message = "بيانات التكليف الحالية على الخادم غير مكتملة.",
+                        validationErrors = listOf(PlanValidationError.INCOMPLETE_LEGACY_RECORD)
+                    )
+                if (preflightExisting.administrationId != administrationId) {
+                    throw PlanRemotePermissionException("لا يمكن نقل التكليف إلى إدارة تعليمية أخرى.")
+                }
+                val oldAdminId = preflightExisting.administrationId!!
+                val oldSupervisorId = preflightExisting.supervisorId!!
+                val calcOldLockId = PlanFirestoreSupport.getAssignmentLockId(
+                    administrationId = oldAdminId,
+                    supervisorId = oldSupervisorId,
+                    schoolId = preflightExisting.schoolId,
+                    targetDateMillis = preflightExisting.targetDate
+                )
+                val calcOldPlanSchoolLockId = PlanFirestoreSupport.getPlanSchoolLockId(
+                    preflightExisting.planId,
+                    preflightExisting.schoolId
+                )
+                val newPlanSchoolLockIdForPreflight = PlanFirestoreSupport.getPlanSchoolLockId(
+                    preflightExisting.planId,
+                    assignment.schoolId
+                )
+                val oldWasExempted = preflightExisting.status == PlanAssignmentStatus.EXEMPTED
+                val needOldAssignmentLockPreflight = !oldWasExempted &&
+                    (calcOldLockId != newLockId || assignment.status == PlanAssignmentStatus.EXEMPTED)
+                val needOldPlanSchoolLockPreflight = calcOldPlanSchoolLockId != newPlanSchoolLockIdForPreflight
+
+                preflightOldLockId = calcOldLockId
+                preflightOldPlanSchoolLockId = calcOldPlanSchoolLockId
+                preflightOldWasExempted = oldWasExempted
+                preflightOldAssignmentLock = if (needOldAssignmentLockPreflight) {
+                    gateway.findAssignmentLockForOwner(
+                        lockId = calcOldLockId,
+                        administrationId = oldAdminId,
+                        supervisorId = oldSupervisorId
+                    )
+                } else {
+                    null
+                }
+                preflightOldPlanSchoolLock = if (needOldPlanSchoolLockPreflight) {
+                    gateway.findPlanSchoolLockForOwner(
+                        lockId = calcOldPlanSchoolLockId,
+                        administrationId = oldAdminId,
+                        supervisorId = oldSupervisorId
+                    )
+                } else {
+                    null
+                }
+            } else {
+                preflightOldLockId = null
+                preflightOldPlanSchoolLockId = null
+                preflightOldWasExempted = false
+                preflightOldAssignmentLock = null
+                preflightOldPlanSchoolLock = null
+            }
+
+            transactionStarted = true
             val updatedAssignment = gateway.runTransaction { tx ->
                 val existingRaw = tx.getPlanAssignment(assignment.assignmentId)
                     ?: throw PlanRemoteConflictException("التكليف المطلوب تحديثه غير موجود على الخادم.")
@@ -400,22 +577,30 @@ class PlanAssignmentRemoteDataSource internal constructor(
                     schoolId = existing.schoolId,
                     targetDateMillis = existing.targetDate
                 )
-                val skipEmptyReads = caller.role == UserRole.GENERAL_SUPERVISOR
-                val needOldAssignmentLock = !skipEmptyReads ||
-                    (existing.status != PlanAssignmentStatus.EXEMPTED &&
-                        (oldLockId != newLockId || assignment.status == PlanAssignmentStatus.EXEMPTED))
-                val existingOldLock = if (needOldAssignmentLock) {
-                    tx.getAssignmentLock(oldLockId)
-                } else {
-                    null
-                }
-
                 val oldPlanSchoolLockId = PlanFirestoreSupport.getPlanSchoolLockId(existing.planId, existing.schoolId)
                 val newPlanSchoolLockId = PlanFirestoreSupport.getPlanSchoolLockId(existing.planId, assignment.schoolId)
-                val existingOldPlanSchoolLock = if (!skipEmptyReads || oldPlanSchoolLockId != newPlanSchoolLockId) {
-                    tx.getPlanSchoolLock(oldPlanSchoolLockId)
+
+                if (isGeneralSupervisor) {
+                    if (oldLockId != preflightOldLockId ||
+                        oldPlanSchoolLockId != preflightOldPlanSchoolLockId ||
+                        (existing.status == PlanAssignmentStatus.EXEMPTED) != preflightOldWasExempted
+                    ) {
+                        throw PlanRemoteConflictException(
+                            "تغيرت بيانات التكليف أو حالة القفل أثناء المعالجة؛ يرجى إعادة المحاولة."
+                        )
+                    }
+                }
+
+                val existingOldLock = if (isGeneralSupervisor) {
+                    preflightOldAssignmentLock
                 } else {
-                    null
+                    tx.getAssignmentLock(oldLockId)
+                }
+
+                val existingOldPlanSchoolLock = if (isGeneralSupervisor) {
+                    preflightOldPlanSchoolLock
+                } else {
+                    tx.getPlanSchoolLock(oldPlanSchoolLockId)
                 }
 
                 if (caller.role != UserRole.GENERAL_SUPERVISOR) {
@@ -565,7 +750,69 @@ class PlanAssignmentRemoteDataSource internal constructor(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, "${PlanFirestoreSupport.COLLECTION_PLAN_ASSIGNMENTS}/${assignment.assignmentId}")
+            val caller = verifiedCaller
+            val adminId = assignment.administrationId
+            if (transactionStarted && caller != null && !adminId.isNullOrBlank() &&
+                PlanFirestoreSupport.isPermissionDeniedFirestoreException(e)
+            ) {
+                val conflictEx = recheckAssignmentVersionConflict(
+                    caller = caller,
+                    planId = assignment.planId,
+                    assignmentId = assignment.assignmentId,
+                    administrationId = adminId,
+                    expectedVersion = expectedVersion,
+                    originalError = e
+                )
+                if (conflictEx != null) {
+                    return Result.failure(conflictEx)
+                }
+            }
             Result.failure(PlanFirestoreSupport.mapSanitizedException(e, "التكليف"))
+        }
+    }
+
+    private suspend fun recheckAssignmentVersionConflict(
+        caller: User,
+        planId: String,
+        assignmentId: String,
+        administrationId: String,
+        expectedVersion: Int,
+        originalError: Throwable
+    ): PlanRemoteConflictException? {
+        if (caller.role !in setOf(UserRole.GENERAL_ADMIN, UserRole.ADMINISTRATION_MANAGER, UserRole.GENERAL_SUPERVISOR)) {
+            return null
+        }
+        val raw = try {
+            if (caller.role == UserRole.GENERAL_SUPERVISOR) {
+                gateway.listPlanAssignmentDocuments(
+                    planId = planId,
+                    administrationId = administrationId,
+                    supervisorId = caller.employeeId
+                ).firstOrNull { it.assignmentId == assignmentId }
+            } else {
+                gateway.getPlanAssignmentDocument(assignmentId)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+        val serverAssignment = raw?.let(PlanFirestoreSupport::mapDocumentToPlanAssignment) ?: return null
+        val scopeMatches = when (caller.role) {
+            UserRole.GENERAL_ADMIN -> true
+            UserRole.ADMINISTRATION_MANAGER -> serverAssignment.administrationId == caller.administrationId
+            UserRole.GENERAL_SUPERVISOR -> serverAssignment.supervisorId == caller.employeeId &&
+                serverAssignment.administrationId == administrationId
+            UserRole.SUPERVISOR -> false
+        }
+        val serverVersion = serverAssignment.version ?: return null
+        return if (scopeMatches && serverVersion != expectedVersion) {
+            PlanRemoteConflictException(
+                "تم تعديل التكليف من جلسة أخرى؛ الإصدار الحالي ($serverVersion) لا يطابق المتوقع ($expectedVersion).",
+                originalError
+            )
+        } else {
+            null
         }
     }
 

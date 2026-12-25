@@ -205,6 +205,24 @@ internal interface PlanFirestoreGateway {
         supervisorId: String
     ): List<RawExceptionRequestStatusRecord> = emptyList()
 
+    suspend fun findMonthlyPlanLockForOwner(
+        lockId: String,
+        administrationId: String,
+        supervisorId: String
+    ): RawMonthlyPlanLockDocument? = null
+
+    suspend fun findAssignmentLockForOwner(
+        lockId: String,
+        administrationId: String,
+        supervisorId: String
+    ): RawAssignmentLockDocument? = null
+
+    suspend fun findPlanSchoolLockForOwner(
+        lockId: String,
+        administrationId: String,
+        supervisorId: String
+    ): RawPlanSchoolLockDocument? = null
+
     suspend fun getAdministrationReference(administrationId: String): RawAdministrationReference =
         runTransaction { it.getAdministration(administrationId) }
 
@@ -454,6 +472,51 @@ internal class FirebasePlanFirestoreGateway(
                     status = (doc.get("status") as? String)?.trim()
                 )
             }
+    }
+
+    override suspend fun findMonthlyPlanLockForOwner(
+        lockId: String,
+        administrationId: String,
+        supervisorId: String
+    ): RawMonthlyPlanLockDocument? {
+        val snapshot = firestore.collection(PlanFirestoreSupport.COLLECTION_MONTHLY_PLAN_LOCKS)
+            .whereEqualTo("administrationId", administrationId)
+            .whereEqualTo("supervisorId", supervisorId)
+            .whereEqualTo("lockId", lockId)
+            .limit(1)
+            .get(Source.SERVER)
+            .await()
+        return snapshot.documents.firstOrNull()?.let(::mapSnapshotToRawMonthlyPlanLock)
+    }
+
+    override suspend fun findAssignmentLockForOwner(
+        lockId: String,
+        administrationId: String,
+        supervisorId: String
+    ): RawAssignmentLockDocument? {
+        val snapshot = firestore.collection("plan_assignment_locks")
+            .whereEqualTo("administrationId", administrationId)
+            .whereEqualTo("supervisorId", supervisorId)
+            .whereEqualTo("lockId", lockId)
+            .limit(1)
+            .get(Source.SERVER)
+            .await()
+        return snapshot.documents.firstOrNull()?.let(::mapSnapshotToRawAssignmentLock)
+    }
+
+    override suspend fun findPlanSchoolLockForOwner(
+        lockId: String,
+        administrationId: String,
+        supervisorId: String
+    ): RawPlanSchoolLockDocument? {
+        val snapshot = firestore.collection(PlanFirestoreSupport.COLLECTION_PLAN_SCHOOL_LOCKS)
+            .whereEqualTo("administrationId", administrationId)
+            .whereEqualTo("supervisorId", supervisorId)
+            .whereEqualTo("lockId", lockId)
+            .limit(1)
+            .get(Source.SERVER)
+            .await()
+        return snapshot.documents.firstOrNull()?.let(::mapSnapshotToRawPlanSchoolLock)
     }
 
     override suspend fun <T> runTransaction(block: (PlanTransactionScope) -> T): T {
@@ -1423,6 +1486,20 @@ internal object PlanFirestoreSupport {
             UserRole.ADMINISTRATION_MANAGER -> historyList.filter { it.administrationId == caller.administrationId }
             UserRole.SUPERVISOR, UserRole.GENERAL_SUPERVISOR -> emptyList()
         }
+    }
+
+    fun isPermissionDeniedFirestoreException(exception: Throwable): Boolean {
+        val firestoreException = generateSequence(exception) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        return firestoreException?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+    }
+
+    fun isNotFoundFirestoreException(exception: Throwable): Boolean {
+        val firestoreException = generateSequence(exception) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        return firestoreException?.code == FirebaseFirestoreException.Code.NOT_FOUND
     }
 
     fun mapSanitizedException(exception: Throwable, resourceLabelAr: String): Exception {

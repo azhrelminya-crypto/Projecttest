@@ -252,6 +252,8 @@ class GeneralSupervisorIntegrationTest {
         val exceptionRequestLocks = linkedMapOf<String, Map<String, Any>>()
         var failEmptyReads = false
         var clock = 1_785_100_000_000L
+        var txHistoricalLockGetCount = 0
+        var ownerLockListCount = 0
 
         override suspend fun getCallerProfileDocument(employeeId: String): RemoteUserSnapshotData {
             return users[employeeId] ?: error("Missing profile for $employeeId")
@@ -305,6 +307,39 @@ class GeneralSupervisorIntegrationTest {
             }
         }
 
+        override suspend fun findMonthlyPlanLockForOwner(
+            lockId: String,
+            administrationId: String,
+            supervisorId: String
+        ): RawMonthlyPlanLockDocument? {
+            ownerLockListCount += 1
+            return monthlyPlanLocks[lockId]?.takeIf {
+                it.administrationId == administrationId && it.supervisorId == supervisorId
+            }
+        }
+
+        override suspend fun findAssignmentLockForOwner(
+            lockId: String,
+            administrationId: String,
+            supervisorId: String
+        ): RawAssignmentLockDocument? {
+            ownerLockListCount += 1
+            return assignmentLocks[lockId]?.takeIf {
+                it.administrationId == administrationId && it.supervisorId == supervisorId
+            }
+        }
+
+        override suspend fun findPlanSchoolLockForOwner(
+            lockId: String,
+            administrationId: String,
+            supervisorId: String
+        ): RawPlanSchoolLockDocument? {
+            ownerLockListCount += 1
+            return planSchoolLocks[lockId]?.takeIf {
+                it.administrationId == administrationId && it.supervisorId == supervisorId
+            }
+        }
+
         override suspend fun <T> runTransaction(block: (PlanTransactionScope) -> T): T = synchronized(this) {
             fun resolveTs(raw: Any?): Any? =
                 if (raw == FieldValue.serverTimestamp()) Timestamp(Date(++clock)) else raw
@@ -335,16 +370,19 @@ class GeneralSupervisorIntegrationTest {
                     return found
                 }
                 override fun getAssignmentLock(lockId: String): RawAssignmentLockDocument? {
+                    txHistoricalLockGetCount += 1
                     val found = assignmentLocks[lockId]
                     if (failEmptyReads && found == null) error("PERMISSION_DENIED: empty read on plan_assignment_locks/$lockId")
                     return found
                 }
                 override fun getMonthlyPlanLock(lockId: String): RawMonthlyPlanLockDocument? {
+                    txHistoricalLockGetCount += 1
                     val found = monthlyPlanLocks[lockId]
                     if (failEmptyReads && found == null) error("PERMISSION_DENIED: empty read on monthly_plan_locks/$lockId")
                     return found
                 }
                 override fun getPlanSchoolLock(lockId: String): RawPlanSchoolLockDocument? {
+                    txHistoricalLockGetCount += 1
                     val found = planSchoolLocks[lockId]
                     if (failEmptyReads && found == null) error("PERMISSION_DENIED: empty read on plan_school_locks/$lockId")
                     return found
@@ -1083,7 +1121,7 @@ class GeneralSupervisorIntegrationTest {
         activeSessionUser = generalSupervisor
         val userRepo = UserRepositoryImpl(db.userDao(), sessionProvider, userRemote)
         val planRemote = MonthlyPlanRemoteDataSource(planGateway, sessionProvider)
-        val asgRemote = PlanAssignmentRemoteDataSource(planGateway, sessionProvider)
+        val asgRemote = PlanAssignmentRemoteDataSource(planGateway, sessionProvider, adminRemote)
         val visitRemote = VisitRemoteDataSource(visitGateway, sessionProvider, userRemote)
         val approvalGateway = object : VisitApprovalFirestoreGateway {
             override suspend fun <T> runTransaction(block: (VisitApprovalTransactionScope) -> T): T {
@@ -1877,4 +1915,365 @@ class GeneralSupervisorIntegrationTest {
         )
         assertTrue(postApproveEdit.isFailure)
     }
+
+    @Test
+    fun `11_GeneralSupervisor_missing_historical_locks_update_succeeds_without_tx_lock_get`() = runTest {
+        activeSessionUser = generalSupervisor
+        planGateway.failEmptyReads = true
+        planGateway.schools["inst_a2"] = RawSchoolReference(true, "inst_a2", "admin_a", true, OrgConstants.INSTITUTE_TYPE)
+
+        val planRemote = MonthlyPlanRemoteDataSource(planGateway, sessionProvider)
+        val asgRemote = PlanAssignmentRemoteDataSource(planGateway, sessionProvider)
+
+        val date1 = PlanDateUtils.parseStrictDateToMillis("2026/09/05")!!
+        val date2 = PlanDateUtils.parseStrictDateToMillis("2026/09/12")!!
+        val date3 = PlanDateUtils.parseStrictDateToMillis("2026/09/19")!!
+
+        val plan = com.example.domain.model.MonthlyPlan(
+            planId = "plan_gs_missing_lock",
+            month = 9,
+            year = 2026,
+            administrationId = OrgConstants.MINYA_AZHARI_ZONE_ID,
+            supervisorId = "gsup001",
+            status = MonthlyPlanStatus.DRAFT,
+            version = 1,
+            adminNotes = null,
+            createdBy = "gsup001",
+            createdAt = now,
+            updatedAt = now
+        )
+        val assignment = com.example.domain.model.PlanAssignment(
+            assignmentId = "asg_gs_missing_lock",
+            planId = plan.planId,
+            administrationId = "admin_a",
+            supervisorId = "gsup001",
+            schoolId = "inst_a1",
+            targetDate = date1,
+            status = PlanAssignmentStatus.UPCOMING,
+            version = 1,
+            updatedAt = now
+        )
+        assertTrue(planRemote.createZonePlanWithAssignments(plan, listOf(assignment), details = "إنشاء").isSuccess)
+
+        // Simulate missing historical lock documents
+        val oldPlanLockId = PlanFirestoreSupport.getMonthlyPlanLockId(OrgConstants.MINYA_AZHARI_ZONE_ID, "gsup001", 2026, 9)
+        val newPlanLockId = PlanFirestoreSupport.getMonthlyPlanLockId(OrgConstants.MINYA_AZHARI_ZONE_ID, "gsup001", 2026, 10)
+        val oldAsLockId = PlanFirestoreSupport.getAssignmentLockId("admin_a", "gsup001", "inst_a1", date1)
+        val oldPsLockId = PlanFirestoreSupport.getPlanSchoolLockId(plan.planId, "inst_a1")
+        val newAsLockId = PlanFirestoreSupport.getAssignmentLockId("admin_a", "gsup001", "inst_a2", date2)
+        val newPsLockId = PlanFirestoreSupport.getPlanSchoolLockId(plan.planId, "inst_a2")
+        planGateway.monthlyPlanLocks.remove(oldPlanLockId)
+        planGateway.assignmentLocks.remove(oldAsLockId)
+        planGateway.planSchoolLocks.remove(oldPsLockId)
+
+        planGateway.txHistoricalLockGetCount = 0
+        planGateway.ownerLockListCount = 0
+
+        // 1. Monthly plan move month 9 -> 10 succeeds with missing historical lock and zero tx.getMonthlyPlanLock calls
+        val planRes = planRemote.updateMonthlyPlan(plan.copy(month = 10), expectedVersion = 1, details = "نقل الشهر")
+        assertTrue("Expected success on missing historical plan lock, got: ${planRes.exceptionOrNull()}", planRes.isSuccess)
+        assertEquals(0, planGateway.txHistoricalLockGetCount)
+        assertEquals(1, planGateway.ownerLockListCount)
+        assertFalse(planGateway.monthlyPlanLocks.containsKey(oldPlanLockId))
+        assertEquals(true, planGateway.monthlyPlanLocks[newPlanLockId]?.active)
+        assertEquals(plan.planId, planGateway.monthlyPlanLocks[newPlanLockId]?.planId)
+
+        // 2. Assignment school + date move succeeds with both old locks absent and zero tx.get*Lock calls
+        planGateway.txHistoricalLockGetCount = 0
+        planGateway.ownerLockListCount = 0
+        val moved = asgRemote.updateAssignment(
+            assignment.copy(schoolId = "inst_a2", targetDate = date2),
+            expectedVersion = 1,
+            details = "نقل المعهد والتاريخ"
+        )
+        assertTrue("Expected success on missing historical assignment locks, got: ${moved.exceptionOrNull()}", moved.isSuccess)
+        assertEquals(0, planGateway.txHistoricalLockGetCount)
+        assertEquals(2, planGateway.ownerLockListCount)
+        assertFalse(planGateway.assignmentLocks.containsKey(oldAsLockId))
+        assertFalse(planGateway.planSchoolLocks.containsKey(oldPsLockId))
+        assertEquals(true, planGateway.assignmentLocks[newAsLockId]?.active)
+        assertEquals(true, planGateway.planSchoolLocks[newPsLockId]?.active)
+
+        // 3. UPCOMING -> EXEMPTED succeeds when old assignment lock is missing
+        planGateway.assignmentLocks.remove(newAsLockId)
+        planGateway.txHistoricalLockGetCount = 0
+        planGateway.ownerLockListCount = 0
+        val exempted = asgRemote.updateAssignment(
+            assignment.copy(schoolId = "inst_a2", targetDate = date2, status = PlanAssignmentStatus.EXEMPTED),
+            expectedVersion = 2,
+            details = "إعفاء بدون قفل قديم"
+        )
+        assertTrue(exempted.isSuccess)
+        assertEquals(0, planGateway.txHistoricalLockGetCount)
+        assertEquals(1, planGateway.ownerLockListCount)
+        assertEquals(true, planGateway.planSchoolLocks[newPsLockId]?.active)
+
+        // 4. EXEMPTED -> UPCOMING claims new lock without probing missing old assignment lock
+        planGateway.txHistoricalLockGetCount = 0
+        planGateway.ownerLockListCount = 0
+        val reactivated = asgRemote.updateAssignment(
+            assignment.copy(schoolId = "inst_a2", targetDate = date3, status = PlanAssignmentStatus.UPCOMING),
+            expectedVersion = 3,
+            details = "إعادة تفعيل"
+        )
+        assertTrue(reactivated.isSuccess)
+        assertEquals(0, planGateway.txHistoricalLockGetCount)
+        assertEquals(0, planGateway.ownerLockListCount)
+        val date3LockId = PlanFirestoreSupport.getAssignmentLockId("admin_a", "gsup001", "inst_a2", date3)
+        assertEquals(true, planGateway.assignmentLocks[date3LockId]?.active)
+    }
+
+    @Test
+    fun `12_GeneralSupervisor_vacates_safely_when_historical_lock_belongs_to_another_plan_or_assignment`() = runTest {
+        activeSessionUser = generalSupervisor
+        planGateway.failEmptyReads = true
+        planGateway.schools["inst_a2"] = RawSchoolReference(true, "inst_a2", "admin_a", true, OrgConstants.INSTITUTE_TYPE)
+
+        val planRemote = MonthlyPlanRemoteDataSource(planGateway, sessionProvider)
+        val asgRemote = PlanAssignmentRemoteDataSource(planGateway, sessionProvider)
+
+        val date1 = PlanDateUtils.parseStrictDateToMillis("2026/08/05")!!
+        val date2 = PlanDateUtils.parseStrictDateToMillis("2026/08/12")!!
+        val date3 = PlanDateUtils.parseStrictDateToMillis("2026/08/19")!!
+
+        val plan = com.example.domain.model.MonthlyPlan(
+            planId = "plan_gs_conflict_old",
+            month = 8,
+            year = 2026,
+            administrationId = OrgConstants.MINYA_AZHARI_ZONE_ID,
+            supervisorId = "gsup001",
+            status = MonthlyPlanStatus.DRAFT,
+            version = 1,
+            adminNotes = null,
+            createdBy = "gsup001",
+            createdAt = now,
+            updatedAt = now
+        )
+        val assignment = com.example.domain.model.PlanAssignment(
+            assignmentId = "asg_gs_conflict_old",
+            planId = plan.planId,
+            administrationId = "admin_a",
+            supervisorId = "gsup001",
+            schoolId = "inst_a1",
+            targetDate = date1,
+            status = PlanAssignmentStatus.UPCOMING,
+            version = 1,
+            updatedAt = now
+        )
+        assertTrue(planRemote.createZonePlanWithAssignments(plan, listOf(assignment), details = "إنشاء").isSuccess)
+
+        val oldPlanLockId = PlanFirestoreSupport.getMonthlyPlanLockId(OrgConstants.MINYA_AZHARI_ZONE_ID, "gsup001", 2026, 8)
+        val newPlanLockId = PlanFirestoreSupport.getMonthlyPlanLockId(OrgConstants.MINYA_AZHARI_ZONE_ID, "gsup001", 2026, 9)
+        val oldAsLockId = PlanFirestoreSupport.getAssignmentLockId("admin_a", "gsup001", "inst_a1", date1)
+        val newAsLockId = PlanFirestoreSupport.getAssignmentLockId("admin_a", "gsup001", "inst_a1", date2)
+        val oldPsLockId = PlanFirestoreSupport.getPlanSchoolLockId(plan.planId, "inst_a1")
+        val newPsLockId = PlanFirestoreSupport.getPlanSchoolLockId(plan.planId, "inst_a2")
+
+        // 1. Foreign active monthly_plan_lock on old period is left untouched while plan vacates to month 9
+        planGateway.monthlyPlanLocks[oldPlanLockId] = planGateway.monthlyPlanLocks[oldPlanLockId]!!.copy(
+            planId = "other_plan_owner",
+            active = true
+        )
+        val planVacateRes = planRemote.updateMonthlyPlan(plan.copy(month = 9), expectedVersion = 1, details = "نقل مع قفل أجنبي قديم")
+        assertTrue("Expected vacate to succeed, got: ${planVacateRes.exceptionOrNull()}", planVacateRes.isSuccess)
+        assertEquals(9, planGateway.plans[plan.planId]?.monthRaw?.let { PlanFirestoreSupport.coerceStrictInt(it) })
+        assertEquals("other_plan_owner", planGateway.monthlyPlanLocks[oldPlanLockId]?.planId)
+        assertEquals(true, planGateway.monthlyPlanLocks[oldPlanLockId]?.active)
+        assertEquals(plan.planId, planGateway.monthlyPlanLocks[newPlanLockId]?.planId)
+        assertEquals(true, planGateway.monthlyPlanLocks[newPlanLockId]?.active)
+
+        // 2. Foreign active plan_assignment_lock on old date is left untouched while assignment vacates to date2
+        planGateway.assignmentLocks[oldAsLockId] = planGateway.assignmentLocks[oldAsLockId]!!.copy(
+            assignmentId = "other_assignment_owner",
+            active = true
+        )
+        val asLockVacateRes = asgRemote.updateAssignment(
+            assignment.copy(targetDate = date2),
+            expectedVersion = 1,
+            details = "نقل تاريخ مع قفل أجنبي قديم"
+        )
+        assertTrue("Expected vacate to succeed, got: ${asLockVacateRes.exceptionOrNull()}", asLockVacateRes.isSuccess)
+        assertEquals("other_assignment_owner", planGateway.assignmentLocks[oldAsLockId]?.assignmentId)
+        assertEquals(true, planGateway.assignmentLocks[oldAsLockId]?.active)
+        assertEquals(assignment.assignmentId, planGateway.assignmentLocks[newAsLockId]?.assignmentId)
+        assertEquals(true, planGateway.assignmentLocks[newAsLockId]?.active)
+
+        // 3. Foreign active plan_school_lock on old school is left untouched while assignment moves to inst_a2
+        planGateway.planSchoolLocks[oldPsLockId] = planGateway.planSchoolLocks[oldPsLockId]!!.copy(
+            assignmentId = "other_ps_assignment_owner",
+            active = true
+        )
+        val psLockVacateRes = asgRemote.updateAssignment(
+            assignment.copy(schoolId = "inst_a2", targetDate = date3),
+            expectedVersion = 2,
+            details = "نقل معهد مع قفل أجنبي قديم"
+        )
+        assertTrue("Expected vacate to succeed, got: ${psLockVacateRes.exceptionOrNull()}", psLockVacateRes.isSuccess)
+        assertEquals("other_ps_assignment_owner", planGateway.planSchoolLocks[oldPsLockId]?.assignmentId)
+        assertEquals(true, planGateway.planSchoolLocks[oldPsLockId]?.active)
+        assertEquals(assignment.assignmentId, planGateway.planSchoolLocks[newPsLockId]?.assignmentId)
+        assertEquals(true, planGateway.planSchoolLocks[newPsLockId]?.active)
+    }
+
+    @Test
+    fun `13_GeneralSupervisor_exempted_school_change_ignores_foreign_assignment_lock_but_releases_own_school_lock`() = runTest {
+        activeSessionUser = generalSupervisor
+        planGateway.failEmptyReads = true
+        planGateway.schools["inst_a2"] = RawSchoolReference(true, "inst_a2", "admin_a", true, OrgConstants.INSTITUTE_TYPE)
+
+        val planRemote = MonthlyPlanRemoteDataSource(planGateway, sessionProvider)
+        val asgRemote = PlanAssignmentRemoteDataSource(planGateway, sessionProvider)
+
+        val date1 = PlanDateUtils.parseStrictDateToMillis("2026/07/05")!!
+        val plan = com.example.domain.model.MonthlyPlan(
+            planId = "plan_gs_exempt_move",
+            month = 7,
+            year = 2026,
+            administrationId = OrgConstants.MINYA_AZHARI_ZONE_ID,
+            supervisorId = "gsup001",
+            status = MonthlyPlanStatus.DRAFT,
+            version = 1,
+            adminNotes = null,
+            createdBy = "gsup001",
+            createdAt = now,
+            updatedAt = now
+        )
+        val exempted = com.example.domain.model.PlanAssignment(
+            assignmentId = "asg_gs_exempt_src",
+            planId = plan.planId,
+            administrationId = "admin_a",
+            supervisorId = "gsup001",
+            schoolId = "inst_a1",
+            targetDate = date1,
+            status = PlanAssignmentStatus.EXEMPTED,
+            version = 1,
+            updatedAt = now
+        )
+        assertTrue(planRemote.createZonePlanWithAssignments(plan, listOf(exempted), details = "إنشاء").isSuccess)
+
+        // Another active assignment legitimately holds the day's assignment lock for inst_a1
+        val dayLockId = PlanFirestoreSupport.getAssignmentLockId("admin_a", "gsup001", "inst_a1", date1)
+        planGateway.assignmentLocks[dayLockId] = RawAssignmentLockDocument(
+            documentId = dayLockId,
+            assignmentId = "asg_other_active",
+            administrationId = "admin_a",
+            supervisorId = "gsup001",
+            schoolId = "inst_a1",
+            dayKey = PlanDateUtils.toCanonicalUtcDayKeyString(date1),
+            targetDate = date1,
+            active = true,
+            rawUpdatedAt = now
+        )
+
+        val oldPsLockId = PlanFirestoreSupport.getPlanSchoolLockId(plan.planId, "inst_a1")
+        val newPsLockId = PlanFirestoreSupport.getPlanSchoolLockId(plan.planId, "inst_a2")
+
+        planGateway.txHistoricalLockGetCount = 0
+        val moved = asgRemote.updateAssignment(
+            exempted.copy(schoolId = "inst_a2"),
+            expectedVersion = 1,
+            details = "نقل تكليف معفي لمعهد آخر"
+        )
+        assertTrue("Expected EXEMPTED school move to succeed, got: ${moved.exceptionOrNull()}", moved.isSuccess)
+        assertEquals(0, planGateway.txHistoricalLockGetCount)
+        assertEquals(false, planGateway.planSchoolLocks[oldPsLockId]?.active)
+        assertEquals(true, planGateway.planSchoolLocks[newPsLockId]?.active)
+        assertEquals("asg_other_active", planGateway.assignmentLocks[dayLockId]?.assignmentId)
+        assertEquals(true, planGateway.assignmentLocks[dayLockId]?.active)
+    }
+
+    @Test
+    fun `14_regression_GeneralAdmin_AdministrationManager_and_Supervisor_update_and_conflict_behavior`() = runTest {
+        planGateway.failEmptyReads = false
+        planGateway.schools["inst_a2"] = RawSchoolReference(true, "inst_a2", "admin_a", true, OrgConstants.INSTITUTE_TYPE)
+
+        val planRemote = MonthlyPlanRemoteDataSource(planGateway, sessionProvider)
+        val asgRemote = PlanAssignmentRemoteDataSource(planGateway, sessionProvider)
+
+        val date1 = PlanDateUtils.parseStrictDateToMillis("2026/05/10")!!
+        val date2 = PlanDateUtils.parseStrictDateToMillis("2026/05/15")!!
+
+        // A. GENERAL_ADMIN updates zone plan & assignment cleanly via transactional reads, and rejects conflicting old lock
+        activeSessionUser = generalAdmin
+        val gaPlan = com.example.domain.model.MonthlyPlan(
+            planId = "plan_ga_reg",
+            month = 5,
+            year = 2026,
+            administrationId = "admin_a",
+            supervisorId = "supa001",
+            status = MonthlyPlanStatus.DRAFT,
+            version = 1,
+            adminNotes = null,
+            createdBy = "ga001",
+            createdAt = now,
+            updatedAt = now
+        )
+        assertTrue(planRemote.createMonthlyPlan(gaPlan, details = "إنشاء خطة").isSuccess)
+        val gaAsg = com.example.domain.model.PlanAssignment(
+            assignmentId = "asg_ga_reg",
+            planId = gaPlan.planId,
+            administrationId = "admin_a",
+            supervisorId = "supa001",
+            schoolId = "inst_a1",
+            targetDate = date1,
+            status = PlanAssignmentStatus.UPCOMING,
+            version = 1,
+            updatedAt = now
+        )
+        assertTrue(asgRemote.createAssignment(gaAsg, details = "إنشاء تكليف").isSuccess)
+
+        planGateway.txHistoricalLockGetCount = 0
+        val gaPlanMove = planRemote.updateMonthlyPlan(gaPlan.copy(month = 6), expectedVersion = 1, details = "نقل شهر")
+        assertTrue(gaPlanMove.isSuccess)
+        assertTrue(planGateway.txHistoricalLockGetCount > 0)
+        assertEquals(false, planGateway.monthlyPlanLocks[PlanFirestoreSupport.getMonthlyPlanLockId("admin_a", "supa001", 2026, 5)]?.active)
+        assertEquals(true, planGateway.monthlyPlanLocks[PlanFirestoreSupport.getMonthlyPlanLockId("admin_a", "supa001", 2026, 6)]?.active)
+
+        val gaAsgMove = asgRemote.updateAssignment(gaAsg.copy(schoolId = "inst_a2", targetDate = date2), expectedVersion = 1, details = "نقل تكليف")
+        assertTrue(gaAsgMove.isSuccess)
+        assertEquals(false, planGateway.assignmentLocks[PlanFirestoreSupport.getAssignmentLockId("admin_a", "supa001", "inst_a1", date1)]?.active)
+        assertEquals(true, planGateway.assignmentLocks[PlanFirestoreSupport.getAssignmentLockId("admin_a", "supa001", "inst_a2", date2)]?.active)
+        assertEquals(false, planGateway.planSchoolLocks[PlanFirestoreSupport.getPlanSchoolLockId(gaPlan.planId, "inst_a1")]?.active)
+        assertEquals(true, planGateway.planSchoolLocks[PlanFirestoreSupport.getPlanSchoolLockId(gaPlan.planId, "inst_a2")]?.active)
+
+        // Foreign old lock is left untouched while GENERAL_ADMIN vacates cleanly to month 7
+        val gaMonth6Lock = PlanFirestoreSupport.getMonthlyPlanLockId("admin_a", "supa001", 2026, 6)
+        val gaMonth7Lock = PlanFirestoreSupport.getMonthlyPlanLockId("admin_a", "supa001", 2026, 7)
+        planGateway.monthlyPlanLocks[gaMonth6Lock] = planGateway.monthlyPlanLocks[gaMonth6Lock]!!.copy(
+            planId = "other_ga_plan",
+            active = true
+        )
+        assertTrue(planRemote.updateMonthlyPlan(gaPlan.copy(month = 7), expectedVersion = 2).isSuccess)
+        assertEquals("other_ga_plan", planGateway.monthlyPlanLocks[gaMonth6Lock]?.planId)
+        assertEquals(true, planGateway.monthlyPlanLocks[gaMonth6Lock]?.active)
+        assertEquals(gaPlan.planId, planGateway.monthlyPlanLocks[gaMonth7Lock]?.planId)
+
+        // B. ADMINISTRATION_MANAGER updates own admin_a plan cleanly and vacates foreign old lock untouched
+        activeSessionUser = mgrAdminA
+        val mgrPlan = gaPlan.copy(planId = "plan_mgr_reg", month = 4, createdBy = "mgra001")
+        assertTrue(planRemote.createMonthlyPlan(mgrPlan, details = "خطة مدير").isSuccess)
+        val mgrMoved = planRemote.updateMonthlyPlan(mgrPlan.copy(month = 3), expectedVersion = 1, details = "تعديل شهر")
+        assertTrue(mgrMoved.isSuccess)
+        assertEquals(false, planGateway.monthlyPlanLocks[PlanFirestoreSupport.getMonthlyPlanLockId("admin_a", "supa001", 2026, 4)]?.active)
+        assertEquals(true, planGateway.monthlyPlanLocks[PlanFirestoreSupport.getMonthlyPlanLockId("admin_a", "supa001", 2026, 3)]?.active)
+
+        val mgrMonth3Lock = PlanFirestoreSupport.getMonthlyPlanLockId("admin_a", "supa001", 2026, 3)
+        val mgrMonth2Lock = PlanFirestoreSupport.getMonthlyPlanLockId("admin_a", "supa001", 2026, 2)
+        planGateway.monthlyPlanLocks[mgrMonth3Lock] = planGateway.monthlyPlanLocks[mgrMonth3Lock]!!.copy(
+            planId = "other_mgr_plan",
+            active = true
+        )
+        assertTrue(planRemote.updateMonthlyPlan(mgrPlan.copy(month = 2), expectedVersion = 2).isSuccess)
+        assertEquals("other_mgr_plan", planGateway.monthlyPlanLocks[mgrMonth3Lock]?.planId)
+        assertEquals(true, planGateway.monthlyPlanLocks[mgrMonth3Lock]?.active)
+        assertEquals(mgrPlan.planId, planGateway.monthlyPlanLocks[mgrMonth2Lock]?.planId)
+
+        // C. SUPERVISOR remains blocked from updating plans and assignments
+        activeSessionUser = regularSupervisorA
+        val supPlanUpdate = planRemote.updateMonthlyPlan(mgrPlan.copy(month = 2), expectedVersion = 2)
+        val supAsgUpdate = asgRemote.updateAssignment(gaAsg.copy(targetDate = date1), expectedVersion = 2)
+        assertTrue(supPlanUpdate.exceptionOrNull() is com.example.data.remote.PlanRemotePermissionException)
+        assertTrue(supAsgUpdate.exceptionOrNull() is com.example.data.remote.PlanRemotePermissionException)
+    }
 }
+

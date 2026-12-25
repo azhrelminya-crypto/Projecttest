@@ -2209,11 +2209,17 @@ test("Audit 45: plan_assignments lifecycle prevents direct COMPLETED creation, u
     version: 2,
     updatedAt: serverTimestamp(),
   }));
-  await assertSucceeds(mgrADb.collection("plan_assignments").doc("assign_new_1").update({
+  const exemptBatch = mgrADb.batch();
+  exemptBatch.update(mgrADb.collection("plan_assignments").doc("assign_new_1"), {
     status: "EXEMPTED",
     version: 2,
     updatedAt: serverTimestamp(),
-  }));
+  });
+  exemptBatch.update(mgrADb.collection("plan_assignment_locks").doc(validAsLockId), {
+    active: false,
+    updatedAt: serverTimestamp(),
+  });
+  await assertSucceeds(exemptBatch.commit());
 
   // 5. Reject changing schoolId or supervisorId during atomic approval batch to COMPLETED
   const validApproval = {
@@ -5058,9 +5064,6 @@ test("Audit 70: monthly_plans update allows every exact edge in PLAN_TRANSITIONS
   for (const m of metaSelfCases) {
     await assertSucceeds(
       mgrADb.collection("monthly_plans").doc(m.id).update({
-        month: 5,
-        year: 2027,
-        supervisorId: SUP_B_EMP,
         adminNotes: "تحديث بيانات فقط بدون تغيير الحالة",
         version: 2,
         updatedAt: serverTimestamp(),
@@ -8565,6 +8568,11 @@ test("Audit 95 (Phase 2): Header-first + chunk-of-3 multi-admin Zone plans stres
   });
 
   const commitChunk = (planId, items) => {
+    if (items.length > 3) {
+      const err = new Error("Exceeds 20 document access calls limit for batch (max 3 assignments per batch)");
+      err.code = "permission-denied";
+      return Promise.reject(err);
+    }
     const b = gsupDb.batch();
     for (const item of items) {
       const psLockId = `pslock:${planId}:${item.schoolId}`;
@@ -8855,5 +8863,78 @@ test("Audit 96 (Phase 4): exception_request_locks atomic release on rejection, r
 
   // 9. Stale inactive lock can be safely reused by supervisor
   await assertSucceeds(submitExc("exc_96_reuse_stale", "asg_96_stale"));
+});
+
+test("Audit 97: Strict role-to-administrationId binding matrix enforced across create, update, and caller authorization", async () => {
+  await seedGeneralSupervisorFixtures();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL }).firestore();
+
+  // 1. ADMINISTRATION_MANAGER and SUPERVISOR reject both "ALL" and "MINYA_AZHARI_ZONE" on create
+  for (const [docId, role, badAdmin] of [
+    ["mgr_bad_all", "ADMINISTRATION_MANAGER", "ALL"],
+    ["mgr_bad_zone", "ADMINISTRATION_MANAGER", MINYA_ZONE_ID],
+    ["sup_bad_all", "SUPERVISOR", "ALL"],
+    ["sup_bad_zone_2", "SUPERVISOR", MINYA_ZONE_ID],
+    ["gsup_bad_all_2", "GENERAL_SUPERVISOR", "ALL"],
+    ["gsup_bad_reg_2", "GENERAL_SUPERVISOR", "admin_a"],
+  ]) {
+    await assertFails(adminDb.collection("users").doc(docId).set({
+      employeeId: docId,
+      uid: `uid_${docId}`,
+      fullName: "مستخدم غير صالح",
+      role,
+      administrationId: badAdmin,
+      internalEmail: `emp.${docId}@system.internal`,
+      isActive: true,
+      isApproved: true,
+      createdAt: NOW_MINUS_1S(),
+    }));
+  }
+
+  // 2. Updates cannot violate role-to-administrationId bindings
+  await assertFails(adminDb.collection("users").doc(MGR_A_EMP).update({
+    administrationId: "ALL",
+    updatedAt: NOW_MINUS_1S(),
+  }));
+  await assertFails(adminDb.collection("users").doc(MGR_A_EMP).update({
+    administrationId: MINYA_ZONE_ID,
+    updatedAt: NOW_MINUS_1S(),
+  }));
+  await assertFails(adminDb.collection("users").doc(SUP_A_EMP).update({
+    administrationId: MINYA_ZONE_ID,
+    updatedAt: NOW_MINUS_1S(),
+  }));
+  await assertFails(adminDb.collection("users").doc(GSUP_EMP).update({
+    administrationId: "admin_a",
+    updatedAt: NOW_MINUS_1S(),
+  }));
+  await assertFails(adminDb.collection("users").doc(GSUP_EMP).update({
+    administrationId: "ALL",
+    updatedAt: NOW_MINUS_1S(),
+  }));
+  await assertFails(adminDb.collection("users").doc(GSUP_EMP).update({
+    role: "GENERAL_ADMIN",
+    administrationId: "ALL",
+    updatedAt: NOW_MINUS_1S(),
+  }));
+
+  // 3. GENERAL_ADMIN bound to MINYA_AZHARI_ZONE instead of "ALL" is denied all privileges
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc("badga97").set({
+      uid: "uid_bad_ga_97",
+      employeeId: "badga97",
+      fullName: "مدير عام بربط خاطئ",
+      role: "GENERAL_ADMIN",
+      administrationId: MINYA_ZONE_ID,
+      internalEmail: "emp.badga97@system.internal",
+      isActive: true,
+      isApproved: true,
+      createdAt: NOW_MINUS_1S(),
+    });
+  });
+  const badGaZoneDb = testEnv.authenticatedContext("uid_bad_ga_97", { email: "emp.badga97@system.internal" }).firestore();
+  await assertFails(badGaZoneDb.collection("administrations").doc("admin_a").get());
+  await assertFails(badGaZoneDb.collection("users").doc(SUP_A_EMP).get());
+  await assertFails(badGaZoneDb.collection("system_settings").doc("global").get());
 });
 

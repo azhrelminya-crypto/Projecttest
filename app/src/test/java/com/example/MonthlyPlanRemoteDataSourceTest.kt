@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.data.remote.AdministrationFirestoreGateway
+import com.example.data.remote.AdministrationRemoteDataSource
 import com.example.data.remote.MonthlyPlanRemoteDataSource
 import com.example.data.remote.PlanAssignmentRemoteDataSource
 import com.example.data.remote.PlanFirestoreGateway
@@ -9,17 +11,21 @@ import com.example.data.remote.PlanRemoteNetworkException
 import com.example.data.remote.PlanRemotePermissionException
 import com.example.data.remote.PlanRemoteValidationException
 import com.example.data.remote.PlanTransactionScope
+import com.example.data.remote.RawAdministrationDocument
 import com.example.data.remote.RawAdministrationReference
 import com.example.data.remote.RawMonthlyPlanDocument
 import com.example.data.remote.RawPlanAssignmentDocument
 import com.example.data.remote.RawPlanHistoryDocument
 import com.example.data.remote.RawSchoolReference
+import com.example.data.remote.UserDirectoryRemoteSource
 import com.example.domain.model.AdminNotesUpdate
 import com.example.domain.model.MonthlyPlan
 import com.example.domain.model.MonthlyPlanStatus
+import com.example.domain.model.OrgConstants
 import com.example.domain.model.PlanAssignment
 import com.example.domain.model.PlanAssignmentStatus
 import com.example.domain.model.PlanHistory
+import com.example.domain.model.User
 import com.example.domain.model.UserRole
 import com.example.domain.repository.AuthSessionProvider
 import com.example.domain.repository.AuthSessionReadBlockReason
@@ -1787,6 +1793,187 @@ class MonthlyPlanRemoteDataSourceTest {
         assertTrue(cancelRes.isSuccess)
         assertEquals(listOf(expectedLockId), gateway.txMonthlyPlanLockReadIds)
         assertEquals(false, gateway.monthlyPlanLocks[expectedLockId]?.active)
+    }
+
+    @Test
+    fun generalSupervisor_fetchAssignments_queriesPerActiveAdminWithPlanAndSupervisor_deduplicates_andExcludesOthers() = runBlocking {
+        seedUser("gsup01", "uid_gsup01", "موجه عام 1", UserRole.GENERAL_SUPERVISOR, OrgConstants.MINYA_AZHARI_ZONE_ID)
+        seedUser("gsup02", "uid_gsup02", "موجه عام 2", UserRole.GENERAL_SUPERVISOR, OrgConstants.MINYA_AZHARI_ZONE_ID)
+        signInAs("gsup01", "uid_gsup01")
+
+        // Zone plans for gsup01 and gsup02
+        seedExistingPlan("plan_zone_1", OrgConstants.MINYA_AZHARI_ZONE_ID, "gsup01", month = 11, year = 2026)
+        seedExistingPlan("plan_zone_2", OrgConstants.MINYA_AZHARI_ZONE_ID, "gsup01", month = 12, year = 2026)
+        seedExistingPlan("plan_zone_other", OrgConstants.MINYA_AZHARI_ZONE_ID, "gsup02", month = 12, year = 2026)
+
+        // Assignments across two active educational administrations + another supervisor's assignment
+        seedExistingAssignment("asg_gs_east", "plan_zone_1", "admin_east", "gsup01", "sch_east_1", targetDate = 1_790_000_000_000L)
+        seedExistingAssignment("asg_gs_west", "plan_zone_2", "admin_west", "gsup01", "sch_west_1", targetDate = 1_790_100_000_000L)
+        seedExistingAssignment("asg_other_gs", "plan_zone_other", "admin_east", "gsup02", "sch_east_1", targetDate = 1_790_200_000_000L)
+        seedExistingAssignment("asg_other_sup", "plan_zone_1", "admin_east", "supeast1", "sch_east_2", targetDate = 1_790_300_000_000L)
+
+        // Also seed a duplicate doc with identical assignmentId under a different documentId
+        gateway.assignments["asg_gs_east_dup"] = gateway.assignments["asg_gs_east"]!!.copy(documentId = "asg_gs_east_dup")
+
+        val adminGateway = object : AdministrationFirestoreGateway {
+            override suspend fun listAdministrations(): List<RawAdministrationDocument> = listActiveAdministrations()
+            override suspend fun listActiveAdministrations(): List<RawAdministrationDocument> = listOf(
+                RawAdministrationDocument("admin_east", "admin_east", "إدارة شرق", "م", "", true),
+                RawAdministrationDocument("admin_west", "admin_west", "إدارة غرب", "م", "", true),
+                RawAdministrationDocument("admin_disabled", "admin_disabled", "إدارة معطلة", "م", "", false),
+                RawAdministrationDocument("ALL", "ALL", "الكل", "م", "", true),
+                RawAdministrationDocument(
+                    OrgConstants.MINYA_AZHARI_ZONE_ID,
+                    OrgConstants.MINYA_AZHARI_ZONE_ID,
+                    OrgConstants.MINYA_AZHARI_ZONE_NAME,
+                    "م",
+                    "",
+                    true
+                )
+            )
+            override suspend fun getAdministration(administrationId: String): RawAdministrationDocument? = null
+            override suspend fun createAdministration(administrationId: String, data: Map<String, Any>) {}
+            override suspend fun updateAdministration(administrationId: String, data: Map<String, Any>) {}
+        }
+        val userDir = object : UserDirectoryRemoteSource {
+            override suspend fun fetchCallerProfile(employeeId: String): Result<RemoteUserSnapshotData> =
+                Result.success(gateway.getCallerProfileDocument(employeeId))
+            override suspend fun fetchUsers(requesterRole: UserRole, requesterAdministrationId: String): Result<List<User>> =
+                Result.success(emptyList())
+        }
+        val adminRemote = AdministrationRemoteDataSource(adminGateway, authSessionProvider, userDir)
+        val gsAssignmentRemote = PlanAssignmentRemoteDataSource(gateway, authSessionProvider, adminRemote)
+
+        // A, B, C, D, G with null administrationIdFilter and null planIdFilter
+        gateway.recordedQueries.clear()
+        val fetched = gsAssignmentRemote.fetchAssignments(
+            planIdFilter = null,
+            administrationIdFilter = null,
+            supervisorIdFilter = null
+        ).getOrThrow()
+
+        assertEquals(listOf("asg_gs_east", "asg_gs_west"), fetched.map { it.assignmentId })
+        assertEquals("admin_east", fetched.first { it.assignmentId == "asg_gs_east" }.administrationId)
+        assertEquals("admin_west", fetched.first { it.assignmentId == "asg_gs_west" }.administrationId)
+
+        val assignmentQueries = gateway.recordedQueries.filter { it.collection == "plan_assignments" }
+        assertTrue(assignmentQueries.isNotEmpty())
+        assertTrue(
+            "Every GENERAL_SUPERVISOR assignment query must include planId, administrationId, and supervisorId",
+            assignmentQueries.all {
+                !it.planId.isNullOrBlank() &&
+                    !it.administrationId.isNullOrBlank() &&
+                    it.supervisorId == "gsup01"
+            }
+        )
+        assertTrue(
+            "No unscoped or excluded admin queries allowed",
+            assignmentQueries.none {
+                it.administrationId == null ||
+                    it.administrationId == "ALL" ||
+                    it.administrationId == OrgConstants.MINYA_AZHARI_ZONE_ID ||
+                    it.administrationId == "admin_disabled"
+            }
+        )
+
+        // Same behavior when administrationIdFilter == "ALL" and explicit planIdFilter
+        gateway.recordedQueries.clear()
+        val fetchedAllFilter = gsAssignmentRemote.fetchAssignments(
+            planIdFilter = "plan_zone_2",
+            administrationIdFilter = "ALL"
+        ).getOrThrow()
+        assertEquals(listOf("asg_gs_west"), fetchedAllFilter.map { it.assignmentId })
+        val filteredQueries = gateway.recordedQueries.filter { it.collection == "plan_assignments" }
+        assertTrue(filteredQueries.all { it.planId == "plan_zone_2" && !it.administrationId.isNullOrBlank() && it.supervisorId == "gsup01" })
+
+        // G: Even if gateway returns identical valid assignment documents multiple times across queries, result is deduplicated
+        val duplicatingGateway = object : PlanFirestoreGateway by gateway {
+            override suspend fun listPlanAssignmentDocuments(
+                planId: String?,
+                administrationId: String?,
+                supervisorId: String?
+            ): List<RawPlanAssignmentDocument> {
+                val base = gateway.listPlanAssignmentDocuments(planId, administrationId, supervisorId)
+                return base + base
+            }
+        }
+        val dupAssignmentRemote = PlanAssignmentRemoteDataSource(duplicatingGateway, authSessionProvider, adminRemote)
+        val deduplicated = dupAssignmentRemote.fetchAssignments().getOrThrow()
+        assertEquals(listOf("asg_gs_east", "asg_gs_west"), deduplicated.map { it.assignmentId })
+
+        // D: Explicitly requesting another supervisor's assignments is rejected
+        assertTrue(gsAssignmentRemote.fetchAssignments(supervisorIdFilter = "gsup02").exceptionOrNull() is PlanRemotePermissionException)
+    }
+
+    @Test
+    fun generalSupervisor_fetchAssignments_failsExplicitlyWhenAdministrationListFails_neverUnscoped() = runBlocking {
+        seedUser("gsup01", "uid_gsup01", "موجه عام 1", UserRole.GENERAL_SUPERVISOR, OrgConstants.MINYA_AZHARI_ZONE_ID)
+        signInAs("gsup01", "uid_gsup01")
+        seedExistingPlan("plan_zone_1", OrgConstants.MINYA_AZHARI_ZONE_ID, "gsup01", month = 11, year = 2026)
+        seedExistingAssignment("asg_gs_east", "plan_zone_1", "admin_east", "gsup01", "sch_east_1")
+
+        var adminError: Throwable = FirebaseFirestoreException(
+            "PERMISSION_DENIED: missing permission on administrations",
+            FirebaseFirestoreException.Code.PERMISSION_DENIED
+        )
+        val failingAdminGateway = object : AdministrationFirestoreGateway {
+            override suspend fun listAdministrations(): List<RawAdministrationDocument> = throw adminError
+            override suspend fun listActiveAdministrations(): List<RawAdministrationDocument> = throw adminError
+            override suspend fun getAdministration(administrationId: String): RawAdministrationDocument? = null
+            override suspend fun createAdministration(administrationId: String, data: Map<String, Any>) {}
+            override suspend fun updateAdministration(administrationId: String, data: Map<String, Any>) {}
+        }
+        val userDir = object : UserDirectoryRemoteSource {
+            override suspend fun fetchCallerProfile(employeeId: String): Result<RemoteUserSnapshotData> =
+                Result.success(gateway.getCallerProfileDocument(employeeId))
+            override suspend fun fetchUsers(requesterRole: UserRole, requesterAdministrationId: String): Result<List<User>> =
+                Result.success(emptyList())
+        }
+        val adminRemote = AdministrationRemoteDataSource(failingAdminGateway, authSessionProvider, userDir)
+        val gsAssignmentRemote = PlanAssignmentRemoteDataSource(gateway, authSessionProvider, adminRemote)
+
+        gateway.recordedQueries.clear()
+        val permRes = gsAssignmentRemote.fetchAssignments()
+        assertTrue(permRes.isFailure)
+        assertTrue(permRes.exceptionOrNull() is PlanRemotePermissionException)
+        assertTrue(gateway.recordedQueries.none { it.collection == "plan_assignments" })
+
+        adminError = FirebaseFirestoreException("UNAVAILABLE", FirebaseFirestoreException.Code.UNAVAILABLE)
+        gateway.recordedQueries.clear()
+        val netRes = gsAssignmentRemote.fetchAssignments()
+        assertTrue(netRes.isFailure)
+        assertTrue(netRes.exceptionOrNull() is PlanRemoteNetworkException)
+        assertTrue(gateway.recordedQueries.none { it.collection == "plan_assignments" })
+    }
+
+    @Test
+    fun supervisorAndAdministrationManager_fetchAssignments_queryBehaviorUnchanged() = runBlocking {
+        seedExistingPlan("plan_e1", "admin_east", "supeast1")
+        seedExistingPlan("plan_w1", "admin_west", "supwest1")
+        seedExistingAssignment("as_e1", "plan_e1", "admin_east", "supeast1", "sch_east_1")
+        seedExistingAssignment("as_e2", "plan_e1", "admin_east", "supeast2", "sch_east_2")
+        seedExistingAssignment("as_w1", "plan_w1", "admin_west", "supwest1", "sch_west_1")
+
+        // SUPERVISOR queries single own administration + own employeeId directly via gateway (no adminRemote required)
+        signInAs("supeast1", "uid_supeast1")
+        gateway.recordedQueries.clear()
+        val supAssignments = assignmentRemote.fetchAssignments().getOrThrow()
+        assertEquals(listOf("as_e1"), supAssignments.map { it.assignmentId })
+        val supQueries = gateway.recordedQueries.filter { it.collection == "plan_assignments" }
+        assertEquals(1, supQueries.size)
+        assertEquals("admin_east", supQueries.single().administrationId)
+        assertEquals("supeast1", supQueries.single().supervisorId)
+        assertNull(supQueries.single().planId)
+
+        // ADMINISTRATION_MANAGER queries single own administration without supervisor restriction
+        signInAs("mgreast", "uid_mgreast")
+        gateway.recordedQueries.clear()
+        val mgrAssignments = assignmentRemote.fetchAssignments().getOrThrow()
+        assertEquals(setOf("as_e1", "as_e2"), mgrAssignments.map { it.assignmentId }.toSet())
+        val mgrQueries = gateway.recordedQueries.filter { it.collection == "plan_assignments" }
+        assertEquals(1, mgrQueries.size)
+        assertEquals("admin_east", mgrQueries.single().administrationId)
+        assertNull(mgrQueries.single().supervisorId)
     }
 
     private fun utcMillis(year: Int, month: Int, day: Int, hour: Int, minute: Int): Long {

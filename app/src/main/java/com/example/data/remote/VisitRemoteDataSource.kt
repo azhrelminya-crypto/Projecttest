@@ -471,16 +471,19 @@ internal class FirebaseVisitFirestoreGateway(
 class VisitRemoteDataSource internal constructor(
     private val gateway: VisitFirestoreGateway,
     private val authSessionProvider: AuthSessionProvider? = null,
-    private val userRemoteDataSource: UserDirectoryRemoteSource? = null
+    private val userRemoteDataSource: UserDirectoryRemoteSource? = null,
+    private val administrationRemoteDataSource: AdministrationRemoteDataSource? = null
 ) {
     internal constructor(
         firestore: FirebaseFirestore,
         authSessionProvider: AuthSessionProvider? = null,
-        userRemoteDataSource: UserDirectoryRemoteSource? = null
+        userRemoteDataSource: UserDirectoryRemoteSource? = null,
+        administrationRemoteDataSource: AdministrationRemoteDataSource? = null
     ) : this(
         gateway = FirebaseVisitFirestoreGateway(firestore),
         authSessionProvider = authSessionProvider,
-        userRemoteDataSource = userRemoteDataSource ?: UserRemoteDataSource(firestore)
+        userRemoteDataSource = userRemoteDataSource ?: UserRemoteDataSource(firestore),
+        administrationRemoteDataSource = administrationRemoteDataSource ?: AdministrationRemoteDataSource(firestore, authSessionProvider, userRemoteDataSource)
     )
 
     private suspend fun verifyCallerFromServer(): User {
@@ -535,32 +538,55 @@ class VisitRemoteDataSource internal constructor(
             val caller = verifyCallerFromServer()
             val cleanAdminFilter = administrationIdFilter?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
 
-            val (queryAdmin, querySupervisor) = when (caller.role) {
-                UserRole.GENERAL_ADMIN -> cleanAdminFilter to null
-                UserRole.ADMINISTRATION_MANAGER -> {
-                    if (cleanAdminFilter != null && cleanAdminFilter != caller.administrationId) {
-                        throw SecurityException("مدير الإدارة لا يملك صلاحية عرض زيارات إدارة تعليمية أخرى.")
-                    }
-                    caller.administrationId to null
+            val rawDocs = if (caller.role == UserRole.GENERAL_SUPERVISOR && cleanAdminFilter == null) {
+                val adminRemote = administrationRemoteDataSource
+                    ?: return Result.failure(SecurityException("مصدر الإدارات التعليمية غير متاح للموجه العام."))
+                val adminsResult = adminRemote.fetchAdministrations()
+                if (adminsResult.isFailure) {
+                    return Result.failure(adminsResult.exceptionOrNull() ?: Exception("تعذر جلب الإدارات التعليمية النشطة لتحديث الزيارات."))
                 }
-                UserRole.SUPERVISOR -> {
-                    if (cleanAdminFilter != null && cleanAdminFilter != caller.administrationId) {
-                        throw SecurityException("الموجه لا يملك صلاحية عرض زيارات إدارة تعليمية أخرى.")
-                    }
-                    caller.administrationId to caller.employeeId
-                }
-                UserRole.GENERAL_SUPERVISOR -> {
-                    if (cleanAdminFilter == OrgConstants.MINYA_AZHARI_ZONE_ID) {
-                        throw SecurityException("الزيارات ترتبط بالإدارة التعليمية الأصلية للمعهد وليس بالمنطقة مباشرة.")
-                    }
-                    cleanAdminFilter to caller.employeeId
-                }
-            }
+                val eligibleAdmins = adminsResult.getOrNull().orEmpty()
+                    .filter { it.isActive && it.administrationId != OrgConstants.MINYA_AZHARI_ZONE_ID && it.administrationId != "ALL" }
 
-            val rawDocs = gateway.queryVisits(
-                administrationId = queryAdmin,
-                supervisorEmployeeId = querySupervisor
-            )
+                val accumulated = mutableMapOf<String, RawVisitDocument>()
+                for (admin in eligibleAdmins) {
+                    val docs = gateway.queryVisits(
+                        administrationId = admin.administrationId,
+                        supervisorEmployeeId = caller.employeeId
+                    )
+                    for (doc in docs) {
+                        val vId = doc.visitId?.trim()?.takeIf { it.isNotEmpty() } ?: doc.documentId
+                        accumulated[vId] = doc
+                    }
+                }
+                accumulated.values.toList()
+            } else {
+                val (queryAdmin, querySupervisor) = when (caller.role) {
+                    UserRole.GENERAL_ADMIN -> cleanAdminFilter to null
+                    UserRole.ADMINISTRATION_MANAGER -> {
+                        if (cleanAdminFilter != null && cleanAdminFilter != caller.administrationId) {
+                            throw SecurityException("مدير الإدارة لا يملك صلاحية عرض زيارات إدارة تعليمية أخرى.")
+                        }
+                        caller.administrationId to null
+                    }
+                    UserRole.SUPERVISOR -> {
+                        if (cleanAdminFilter != null && cleanAdminFilter != caller.administrationId) {
+                            throw SecurityException("الموجه لا يملك صلاحية عرض زيارات إدارة تعليمية أخرى.")
+                        }
+                        caller.administrationId to caller.employeeId
+                    }
+                    UserRole.GENERAL_SUPERVISOR -> {
+                        if (cleanAdminFilter == OrgConstants.MINYA_AZHARI_ZONE_ID) {
+                            throw SecurityException("الزيارات ترتبط بالإدارة التعليمية الأصلية للمعهد وليس بالمنطقة مباشرة.")
+                        }
+                        cleanAdminFilter to caller.employeeId
+                    }
+                }
+                gateway.queryVisits(
+                    administrationId = queryAdmin,
+                    supervisorEmployeeId = querySupervisor
+                )
+            }
 
             val visits = rawDocs.mapNotNull { doc -> mapRawToDomain(doc) }
             val scoped = when (caller.role) {
@@ -594,32 +620,55 @@ class VisitRemoteDataSource internal constructor(
             val caller = verifyCallerFromServer()
             val cleanAdminFilter = administrationIdFilter?.trim()?.takeIf { it.isNotEmpty() && it != "ALL" }
 
-            val (queryAdmin, querySupervisor) = when (caller.role) {
-                UserRole.GENERAL_ADMIN -> cleanAdminFilter to null
-                UserRole.ADMINISTRATION_MANAGER -> {
-                    if (cleanAdminFilter != null && cleanAdminFilter != caller.administrationId) {
-                        throw SecurityException("مدير الإدارة لا يملك صلاحية عرض قرارات اعتماد إدارة تعليمية أخرى.")
-                    }
-                    caller.administrationId to null
+            val rawDocs = if (caller.role == UserRole.GENERAL_SUPERVISOR && cleanAdminFilter == null) {
+                val adminRemote = administrationRemoteDataSource
+                    ?: return Result.failure(SecurityException("مصدر الإدارات التعليمية غير متاح للموجه العام."))
+                val adminsResult = adminRemote.fetchAdministrations()
+                if (adminsResult.isFailure) {
+                    return Result.failure(adminsResult.exceptionOrNull() ?: Exception("تعذر جلب الإدارات التعليمية النشطة لتحديث قرارات الاعتماد."))
                 }
-                UserRole.SUPERVISOR -> {
-                    if (cleanAdminFilter != null && cleanAdminFilter != caller.administrationId) {
-                        throw SecurityException("الموجه لا يملك صلاحية عرض قرارات اعتماد إدارة تعليمية أخرى.")
-                    }
-                    caller.administrationId to caller.employeeId
-                }
-                UserRole.GENERAL_SUPERVISOR -> {
-                    if (cleanAdminFilter == OrgConstants.MINYA_AZHARI_ZONE_ID) {
-                        throw SecurityException("قرارات الاعتماد ترتبط بالإدارة التعليمية الأصلية للمعهد وليس بالمنطقة مباشرة.")
-                    }
-                    cleanAdminFilter to caller.employeeId
-                }
-            }
+                val eligibleAdmins = adminsResult.getOrNull().orEmpty()
+                    .filter { it.isActive && it.administrationId != OrgConstants.MINYA_AZHARI_ZONE_ID && it.administrationId != "ALL" }
 
-            val rawDocs = gateway.queryVisitApprovals(
-                administrationId = queryAdmin,
-                supervisorEmployeeId = querySupervisor
-            )
+                val accumulated = mutableMapOf<String, RawVisitApprovalDocument>()
+                for (admin in eligibleAdmins) {
+                    val docs = gateway.queryVisitApprovals(
+                        administrationId = admin.administrationId,
+                        supervisorEmployeeId = caller.employeeId
+                    )
+                    for (doc in docs) {
+                        val vId = doc.visitId?.trim()?.takeIf { it.isNotEmpty() } ?: doc.documentId
+                        accumulated[vId] = doc
+                    }
+                }
+                accumulated.values.toList()
+            } else {
+                val (queryAdmin, querySupervisor) = when (caller.role) {
+                    UserRole.GENERAL_ADMIN -> cleanAdminFilter to null
+                    UserRole.ADMINISTRATION_MANAGER -> {
+                        if (cleanAdminFilter != null && cleanAdminFilter != caller.administrationId) {
+                            throw SecurityException("مدير الإدارة لا يملك صلاحية عرض قرارات اعتماد إدارة تعليمية أخرى.")
+                        }
+                        caller.administrationId to null
+                    }
+                    UserRole.SUPERVISOR -> {
+                        if (cleanAdminFilter != null && cleanAdminFilter != caller.administrationId) {
+                            throw SecurityException("الموجه لا يملك صلاحية عرض قرارات اعتماد إدارة تعليمية أخرى.")
+                        }
+                        caller.administrationId to caller.employeeId
+                    }
+                    UserRole.GENERAL_SUPERVISOR -> {
+                        if (cleanAdminFilter == OrgConstants.MINYA_AZHARI_ZONE_ID) {
+                            throw SecurityException("قرارات الاعتماد ترتبط بالإدارة التعليمية الأصلية للمعهد وليس بالمنطقة مباشرة.")
+                        }
+                        cleanAdminFilter to caller.employeeId
+                    }
+                }
+                gateway.queryVisitApprovals(
+                    administrationId = queryAdmin,
+                    supervisorEmployeeId = querySupervisor
+                )
+            }
 
             val approvals = rawDocs.mapNotNull { doc -> mapRawApprovalToDomain(doc) }
             val scoped = when (caller.role) {
@@ -710,10 +759,12 @@ class VisitRemoteDataSource internal constructor(
         primaryRecoveryError: VisitRecoveryErrorRecord,
         allRecoveryErrors: List<VisitRecoveryErrorRecord>,
         visitPath: String,
-        allowDirectTransientReturn: Boolean
+        allowDirectTransientReturn: Boolean,
+        allowRecoveryPermissionCodePromotion: Boolean = false
     ): Throwable {
+        val originalIsPermissionError = isPermissionError(originalCreateException)
         val permissionError = allRecoveryErrors.firstOrNull { isPermissionError(it.exception) }
-        if (permissionError != null) {
+        if (originalIsPermissionError && permissionError != null) {
             val additional = allRecoveryErrors.filter { it !== permissionError }
             return VisitCreateRecoveryPermissionException(
                 originalCreateException = originalCreateException,
@@ -728,8 +779,7 @@ class VisitRemoteDataSource internal constructor(
 
         val originalCode = (originalCreateException as? FirebaseFirestoreException)?.code
         if (allowDirectTransientReturn &&
-            originalCode != FirebaseFirestoreException.Code.PERMISSION_DENIED &&
-            originalCreateException !is SecurityException &&
+            !originalIsPermissionError &&
             isTransientRecoveryException(primaryRecoveryError.exception)
         ) {
             val recoveryEx = primaryRecoveryError.exception
@@ -740,6 +790,18 @@ class VisitRemoteDataSource internal constructor(
         }
 
         val additional = allRecoveryErrors.filter { it !== primaryRecoveryError }
+        val effectiveCode = when {
+            allowRecoveryPermissionCodePromotion &&
+                permissionError != null &&
+                !isTransientRecoveryException(originalCreateException) ->
+                FirebaseFirestoreException.Code.PERMISSION_DENIED
+            originalCode != null -> originalCode
+            allowRecoveryPermissionCodePromotion &&
+                !isTransientRecoveryException(originalCreateException) ->
+                (primaryRecoveryError.exception as? FirebaseFirestoreException)?.code
+                    ?: FirebaseFirestoreException.Code.UNKNOWN
+            else -> FirebaseFirestoreException.Code.UNKNOWN
+        }
         return VisitCreateWithRecoveryFailureException(
             originalCreateException = originalCreateException,
             recoveryException = primaryRecoveryError.exception,
@@ -747,7 +809,8 @@ class VisitRemoteDataSource internal constructor(
             recoveryOperation = primaryRecoveryError.operationType,
             originalPath = visitPath,
             recoveryPath = primaryRecoveryError.path,
-            additionalRecoveryErrors = additional
+            additionalRecoveryErrors = additional,
+            code = effectiveCode
         )
     }
 
@@ -827,7 +890,8 @@ class VisitRemoteDataSource internal constructor(
                                 primaryRecoveryError = record,
                                 allRecoveryErrors = listOf(record),
                                 visitPath = "visits/$visitId",
-                                allowDirectTransientReturn = true
+                                allowDirectTransientReturn = true,
+                                allowRecoveryPermissionCodePromotion = true
                             )
                         )
                     }
@@ -857,7 +921,8 @@ class VisitRemoteDataSource internal constructor(
                                 primaryRecoveryError = record,
                                 allRecoveryErrors = listOf(record),
                                 visitPath = "visits/$visitId",
-                                allowDirectTransientReturn = true
+                                allowDirectTransientReturn = true,
+                                allowRecoveryPermissionCodePromotion = true
                             )
                         )
                     } catch (ex: Exception) {
@@ -874,7 +939,8 @@ class VisitRemoteDataSource internal constructor(
                                 primaryRecoveryError = record,
                                 allRecoveryErrors = listOf(record),
                                 visitPath = "visits/$visitId",
-                                allowDirectTransientReturn = true
+                                allowDirectTransientReturn = true,
+                                allowRecoveryPermissionCodePromotion = true
                             )
                         )
                     }

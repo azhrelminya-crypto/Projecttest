@@ -559,32 +559,41 @@ internal class SupervisionRepositoryImpl(
         if (result.isFailure) {
             return Result.failure(result.exceptionOrNull() ?: Exception("Unknown error"))
         }
-        val approvalsResult = remote.fetchVisitApprovals(cleanAdminFilter)
-        if (approvalsResult.isFailure) {
-            return Result.failure(approvalsResult.exceptionOrNull() ?: Exception("Unknown error"))
+        val visitDtos = result.getOrNull().orEmpty()
+        val entities = visitDtos.map { v ->
+            VisitEntity(
+                visitId = v.visitId,
+                uid = v.uid,
+                employeeId = v.employeeId,
+                supervisorName = v.supervisorName,
+                administrationId = v.administrationId,
+                schoolId = v.schoolId,
+                schoolName = v.schoolName,
+                planId = v.planId,
+                assignmentId = v.assignmentId,
+                visitDate = v.visitDate,
+                latitude = v.latitude,
+                longitude = v.longitude,
+                gpsAccuracyMeters = v.gpsAccuracyMeters,
+                googleMapsUrl = v.googleMapsUrl,
+                notes = v.notes,
+                status = v.status,
+                isExempted = v.isExempted,
+                createdAt = v.createdAt,
+                syncStatus = VisitSyncStatus.SYNCED
+            )
         }
         return try {
-            val entities = result.getOrNull().orEmpty().map { v ->
-                VisitEntity(
-                    visitId = v.visitId,
-                    uid = v.uid,
-                    employeeId = v.employeeId,
-                    supervisorName = v.supervisorName,
-                    administrationId = v.administrationId,
-                    schoolId = v.schoolId,
-                    schoolName = v.schoolName,
-                    planId = v.planId,
-                    assignmentId = v.assignmentId,
-                    visitDate = v.visitDate,
-                    latitude = v.latitude,
-                    longitude = v.longitude,
-                    gpsAccuracyMeters = v.gpsAccuracyMeters,
-                    googleMapsUrl = v.googleMapsUrl,
-                    notes = v.notes,
-                    status = v.status,
-                    isExempted = v.isExempted,
-                    createdAt = v.createdAt,
-                    syncStatus = VisitSyncStatus.SYNCED
+            if (entities.isNotEmpty()) {
+                supervisionDao.mergeRemoteVisits(entities)
+            }
+            val approvalsResult = remote.fetchVisitApprovals(cleanAdminFilter)
+            if (approvalsResult.isFailure) {
+                return Result.failure(
+                    Exception(
+                        "تعذر مزامنة قرارات اعتماد الزيارات بالكامل؛ تم الاحتفاظ بالزيارات المنزلة محليًا.",
+                        approvalsResult.exceptionOrNull()
+                    )
                 )
             }
             val approvalEntities = approvalsResult.getOrNull().orEmpty().map { a ->
@@ -603,7 +612,9 @@ internal class SupervisionRepositoryImpl(
                     createdAt = a.createdAt
                 )
             }
-            supervisionDao.mergeRemoteVisitsAndApprovals(entities, approvalEntities)
+            if (approvalEntities.isNotEmpty()) {
+                supervisionDao.upsertVisitApprovals(approvalEntities)
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
